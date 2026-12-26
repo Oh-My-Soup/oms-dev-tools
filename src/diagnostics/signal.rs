@@ -444,7 +444,6 @@ impl Sigusr2DebugHandler {
     /// Non-Unix fallback: returns [`DevToolsError::UnsupportedPlatform`].
     #[cfg(not(unix))]
     pub async fn wait_for_sigusr2(&self) -> Result<(), DevToolsError> {
-        let _pid = self.pid;
         tokio::task::yield_now().await;
         Err(DevToolsError::UnsupportedPlatform {
             capability: "SIGUSR2",
