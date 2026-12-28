@@ -22,9 +22,9 @@ use crate::{
             GalleryVariantSpec,
         },
         catalog_json::{
-            BoundedJsonValueSeed, BoundedOptionalJsonSeed, BoundedStringSeed, BoundedVariantSeed,
-            BoundedVariantsSeed, CatalogDeserBudget, FixtureDeserBudget, JsonValueState,
-            RejectBudgetSeed, RejectTrailingTupleSeed, budget_exceeded,
+            BoundedJsonValueSeed, BoundedOptionalJsonSeed, BoundedStringSeed, BoundedVariantsSeed,
+            CatalogDeserBudget, FixtureDeserBudget, JsonValueState, RejectBudgetSeed,
+            RejectTrailingTupleSeed, budget_exceeded,
         },
         catalog_reader::BoundedJsonRead,
     },
@@ -627,80 +627,7 @@ impl Serialize for GalleryCatalog {
     }
 }
 
-impl<'de> Deserialize<'de> for GalleryCatalog {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        Self::deserialize_with_limits(deserializer, GalleryCatalogLimits::default())
-    }
-}
-
-impl<'de> Deserialize<'de> for GalleryFixture {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let mut captured_error = None;
-        let mut budget = CatalogDeserBudget {
-            limits: GalleryCatalogLimits::default(),
-            catalog_bytes: 0,
-            catalog_variants: 0,
-            catalog_lines: 0,
-            captured_error: &mut captured_error,
-        };
-        let (fixture, _usage) = BoundedFixtureSeed {
-            catalog: &mut budget,
-        }
-        .deserialize(deserializer)?;
-        Ok(fixture)
-    }
-}
-
-impl<'de> Deserialize<'de> for GalleryVariantSpec {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let mut captured_error = None;
-        let mut catalog_budget = CatalogDeserBudget {
-            limits: GalleryCatalogLimits::default(),
-            catalog_bytes: 0,
-            catalog_variants: 0,
-            catalog_lines: 0,
-            captured_error: &mut captured_error,
-        };
-        let mut fixture_budget = FixtureDeserBudget {
-            catalog: &mut catalog_budget,
-            fixture_bytes: 0,
-            fixture_variants: 0,
-            fixture_lines: 0,
-        };
-        BoundedVariantSeed {
-            budget: &mut fixture_budget,
-        }
-        .deserialize(deserializer)
-    }
-}
-
 impl GalleryCatalog {
-    /// Stream-deserialize a [`GalleryCatalog`] from any `serde::Deserializer`, enforcing
-    /// `limits` incrementally before copying strings or allocating unbounded collections (`CS-37`).
-    pub fn deserialize_with_limits<'de, D>(
-        deserializer: D,
-        limits: GalleryCatalogLimits,
-    ) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let mut captured_error = None;
-        GalleryCatalogSeed {
-            limits,
-            captured_error: &mut captured_error,
-        }
-        .deserialize(deserializer)
-    }
-
     /// Stream-deserialize a [`GalleryCatalog`] from any [`io::Read`] JSON stream, enforcing
     /// lexical token/depth/stream ceilings BEFORE `serde_json` allocates scratch buffers and
     /// enforcing validated [`GalleryCatalogLimits`] incrementally during deserialization (`CS-37`).

@@ -6,9 +6,10 @@ use oms_dev_tools::{
     DevToolsError, NgramModelLimits, NgramParams, NgramPredictor, PredictCompareHarness,
     PredictQuery, PredictSuggestion, ProseBlender, WebPrior, WebPriorLimits, WordPredictor,
     predict::{
-        MAX_CACHE_WINDOW, MAX_SESSION_PROMPTS, MAX_WEB_PRIOR_BIGRAMS, MAX_WEB_PRIOR_WORD_BYTES,
-        WebBigramEntry, WebUnigramEntry, is_learnable, is_typed_like, mask_non_prose,
-        model::NgramModel, prose_fraction, prose_words, query::QueryState,
+        MAX_CACHE_WINDOW, MAX_SESSION_PROMPTS, MAX_WEB_PRIOR_BIGRAM_TEXT_BYTES,
+        MAX_WEB_PRIOR_BIGRAMS, MAX_WEB_PRIOR_WORD_BYTES, WebBigramEntry, WebUnigramEntry,
+        is_learnable, is_typed_like, mask_non_prose, model::NgramModel, prose_fraction,
+        prose_words, query::QueryState,
     },
 };
 use oms_sdk::FixedClock;
@@ -997,6 +998,17 @@ fn web_prior_enforces_word_bigram_dictionary_and_heap_bounds_before_allocation()
     ));
     assert!(matches!(
         WebPriorLimits {
+            max_bigram_text_bytes: MAX_WEB_PRIOR_BIGRAM_TEXT_BYTES + 1,
+            ..Default::default()
+        }
+        .validate(),
+        Err(DevToolsError::InvalidConfig {
+            field: "web_prior.max_bigram_text_bytes",
+            ..
+        })
+    ));
+    assert!(matches!(
+        WebPriorLimits {
             max_dict_words: 0,
             ..Default::default()
         }
@@ -1066,6 +1078,7 @@ fn web_prior_enforces_word_bigram_dictionary_and_heap_bounds_before_allocation()
         max_word_bytes: 12,
         max_word_text_bytes: 16,
         max_bigrams: 2,
+        max_bigram_text_bytes: 20,
         max_dict_words: 2,
         max_dict_bytes: 12,
         max_heap_bytes: 512,
@@ -1140,6 +1153,29 @@ fn web_prior_enforces_word_bigram_dictionary_and_heap_bounds_before_allocation()
         })
     ));
 
+    // Aggregate raw bigram text is charged before lowercase, vocabulary lookup, or map insertion,
+    // including entries whose context and follower are absent from the unigram vocabulary.
+    let text_tight = WebPriorLimits {
+        max_bigram_text_bytes: 12,
+        ..tight
+    };
+    assert!(matches!(
+        WebPrior::from_entries_with_limits(
+            &base_unigrams,
+            &[WebBigramEntry {
+                context: "unknownctx".to_owned(),
+                follower: "ghost".to_owned(),
+                probability: 0.5,
+            }],
+            &[],
+            text_tight,
+        ),
+        Err(DevToolsError::BudgetExceeded {
+            resource: "web_prior_bigram_text_bytes",
+            ..
+        })
+    ));
+
     let three_dict = vec!["one".to_owned(), "two".to_owned(), "six".to_owned()];
     assert!(matches!(
         WebPrior::from_entries_with_limits(&base_unigrams, &[], &three_dict, tight),
@@ -1163,6 +1199,7 @@ fn web_prior_enforces_word_bigram_dictionary_and_heap_bounds_before_allocation()
         max_word_bytes: 32,
         max_word_text_bytes: 4_096,
         max_bigrams: 100,
+        max_bigram_text_bytes: 4_096,
         max_dict_words: 100,
         max_dict_bytes: 4_096,
         max_heap_bytes: 256,

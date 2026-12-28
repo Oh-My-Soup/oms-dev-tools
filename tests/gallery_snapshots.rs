@@ -19,10 +19,6 @@ use oms_dev_tools::{
     },
 };
 use oms_sdk::{Clock, FixedClock};
-use serde::de::{
-    self, DeserializeSeed, Deserializer, IntoDeserializer, MapAccess, SeqAccess, Visitor,
-    value::Error as DeValueError,
-};
 use serde_json::json;
 
 #[test]
@@ -532,240 +528,19 @@ fn gallery_renderer_canonicalizes_duplicate_states_and_surfaces_before_allocatio
     );
 }
 
-struct CountingCatalogDeserializer {
-    total_entries: usize,
-    pulled: Arc<AtomicUsize>,
-    deserialized: Arc<AtomicUsize>,
-    as_map: bool,
-    mismatch_key: bool,
-}
-
-struct CountingCatalogMapAccess {
-    total_entries: usize,
-    pulled: Arc<AtomicUsize>,
-    deserialized: Arc<AtomicUsize>,
-    as_map: bool,
-    mismatch_key: bool,
-    yielded: bool,
-}
-
-struct CountingFixturesDeserializer {
-    total_entries: usize,
-    pulled: Arc<AtomicUsize>,
-    deserialized: Arc<AtomicUsize>,
-    as_map: bool,
-    mismatch_key: bool,
-}
-
-struct CountingFixtureSeqAccess {
-    next_idx: usize,
-    total_entries: usize,
-    pulled: Arc<AtomicUsize>,
-    deserialized: Arc<AtomicUsize>,
-}
-
-struct CountingFixtureMapAccess {
-    next_idx: usize,
-    total_entries: usize,
-    pulled: Arc<AtomicUsize>,
-    deserialized: Arc<AtomicUsize>,
-    mismatch_key: bool,
-    current_idx: usize,
-}
-
-struct TrackingJsonDeserializer {
-    value: serde_json::Value,
-    deserialized: Arc<AtomicUsize>,
-}
-
-impl<'de> Deserializer<'de> for TrackingJsonDeserializer {
-    type Error = DeValueError;
-
-    serde::forward_to_deserialize_any! {
-        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
-        bytes byte_buf option unit unit_struct newtype_struct seq tuple
-        tuple_struct map struct enum identifier ignored_any
-    }
-
-    fn deserialize_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
-    where
-        V: Visitor<'de>,
-    {
-        self.deserialized.fetch_add(1, Ordering::SeqCst);
-        self.value
-            .deserialize_any(visitor)
-            .map_err(|err| de::Error::custom(err.to_string()))
-    }
-}
-
-impl<'de> Deserializer<'de> for CountingCatalogDeserializer {
-    type Error = DeValueError;
-
-    serde::forward_to_deserialize_any! {
-        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
-        bytes byte_buf option unit unit_struct newtype_struct seq tuple
-        tuple_struct map struct enum identifier ignored_any
-    }
-
-    fn deserialize_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
-    where
-        V: Visitor<'de>,
-    {
-        visitor.visit_map(CountingCatalogMapAccess {
-            total_entries: self.total_entries,
-            pulled: self.pulled,
-            deserialized: self.deserialized,
-            as_map: self.as_map,
-            mismatch_key: self.mismatch_key,
-            yielded: false,
-        })
-    }
-}
-
-impl<'de> MapAccess<'de> for CountingCatalogMapAccess {
-    type Error = DeValueError;
-
-    fn next_key_seed<K>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error>
-    where
-        K: DeserializeSeed<'de>,
-    {
-        if self.yielded {
-            return Ok(None);
-        }
-        self.yielded = true;
-        seed.deserialize("fixtures".into_deserializer()).map(Some)
-    }
-
-    fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, Self::Error>
-    where
-        V: DeserializeSeed<'de>,
-    {
-        seed.deserialize(CountingFixturesDeserializer {
-            total_entries: self.total_entries,
-            pulled: Arc::clone(&self.pulled),
-            deserialized: Arc::clone(&self.deserialized),
-            as_map: self.as_map,
-            mismatch_key: self.mismatch_key,
-        })
-    }
-}
-
-impl<'de> Deserializer<'de> for CountingFixturesDeserializer {
-    type Error = DeValueError;
-
-    serde::forward_to_deserialize_any! {
-        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
-        bytes byte_buf option unit unit_struct newtype_struct seq tuple
-        tuple_struct map struct enum identifier ignored_any
-    }
-
-    fn deserialize_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
-    where
-        V: Visitor<'de>,
-    {
-        if self.as_map {
-            visitor.visit_map(CountingFixtureMapAccess {
-                next_idx: 0,
-                total_entries: self.total_entries,
-                pulled: self.pulled,
-                deserialized: self.deserialized,
-                mismatch_key: self.mismatch_key,
-                current_idx: 0,
-            })
-        } else {
-            visitor.visit_seq(CountingFixtureSeqAccess {
-                next_idx: 0,
-                total_entries: self.total_entries,
-                pulled: self.pulled,
-                deserialized: self.deserialized,
-            })
-        }
-    }
-}
-
-fn fixture_json_value(idx: usize) -> serde_json::Value {
-    json!({
-        "id": format!("fx_{idx:05}"),
-        "surface": "tool",
-        "label": "Tool",
-        "args": {},
-        "success_output": "ok",
-        "error_output": "",
-        "variants": []
-    })
-}
-
-impl<'de> SeqAccess<'de> for CountingFixtureSeqAccess {
-    type Error = DeValueError;
-
-    fn next_element_seed<T>(&mut self, seed: T) -> Result<Option<T::Value>, Self::Error>
-    where
-        T: DeserializeSeed<'de>,
-    {
-        if self.next_idx >= self.total_entries {
-            return Ok(None);
-        }
-        let idx = self.next_idx;
-        self.next_idx += 1;
-        self.pulled.fetch_add(1, Ordering::SeqCst);
-        seed.deserialize(TrackingJsonDeserializer {
-            value: fixture_json_value(idx),
-            deserialized: Arc::clone(&self.deserialized),
-        })
-        .map(Some)
-    }
-}
-
-impl<'de> MapAccess<'de> for CountingFixtureMapAccess {
-    type Error = DeValueError;
-
-    fn next_key_seed<K>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error>
-    where
-        K: DeserializeSeed<'de>,
-    {
-        if self.next_idx >= self.total_entries {
-            return Ok(None);
-        }
-        self.current_idx = self.next_idx;
-        self.next_idx += 1;
-        self.pulled.fetch_add(1, Ordering::SeqCst);
-        let key_id = if self.mismatch_key {
-            format!("wrong_{:05}", self.current_idx)
-        } else {
-            format!("fx_{:05}", self.current_idx)
-        };
-        seed.deserialize(TrackingJsonDeserializer {
-            value: json!(["tool", key_id]),
-            deserialized: Arc::clone(&self.deserialized),
-        })
-        .map(Some)
-    }
-
-    fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, Self::Error>
-    where
-        V: DeserializeSeed<'de>,
-    {
-        let value = fixture_json_value(self.current_idx);
-        seed.deserialize(value)
-            .map_err(|err| de::Error::custom(err.to_string()))
-    }
-}
-
 #[test]
 fn gallery_raw_catalog_deserialization_enforces_limits_streaming_before_allocation() {
-    // 1. Built-in catalog round-trips losslessly through JSON with exact usage accounting.
+    // 1. Built-in catalog round-trips losslessly through the bounded public JSON entry point.
     let builtins = GalleryCatalog::with_builtin_fixtures();
     let encoded = serde_json::to_string(&builtins).expect("serialize gallery catalog to json");
-    let decoded: GalleryCatalog =
-        serde_json::from_str(&encoded).expect("deserialize gallery catalog from json");
+    let decoded =
+        GalleryCatalog::from_json_str_with_limits(&encoded, GalleryCatalogLimits::default())
+            .expect("deserialize bounded gallery catalog json");
     assert_eq!(decoded, builtins);
     assert_eq!(decoded.total_bytes(), builtins.total_bytes());
     assert_eq!(decoded.total_variants(), builtins.total_variants());
     assert_eq!(decoded.total_lines(), builtins.total_lines());
 
-    // 2. Streaming custom deserializer proof (sequence AND legacy map formats): with a stream
-    //    advertising 100,000 fixtures and `max_fixtures = 2`, deserialization fails closed after
-    //    deserializing ONLY the 2 permitted entries — entry #3 is rejected BEFORE deserialization.
     let tight_limits = GalleryCatalogLimits {
         max_fixtures: 2,
         max_id_bytes: 16,
@@ -781,72 +556,19 @@ fn gallery_raw_catalog_deserialization_enforces_limits_streaming_before_allocati
         max_catalog_variants: 2,
         max_catalog_lines: 3,
     };
-
-    let seq_pulled = Arc::new(AtomicUsize::new(0));
-    let seq_deserialized = Arc::new(AtomicUsize::new(0));
-    let seq_de = CountingCatalogDeserializer {
-        total_entries: 100_000,
-        pulled: Arc::clone(&seq_pulled),
-        deserialized: Arc::clone(&seq_deserialized),
-        as_map: false,
-        mismatch_key: false,
+    let fixture_json_value = |idx: usize| {
+        json!({
+            "id": format!("fx_{idx:05}"),
+            "surface": "tool",
+            "label": "Tool",
+            "args": {},
+            "success_output": "ok",
+            "error_output": "",
+            "variants": []
+        })
     };
-    let seq_err = GalleryCatalog::deserialize_with_limits(seq_de, tight_limits)
-        .expect_err("seq stream exceeding max_fixtures must fail closed");
-    assert!(seq_err.to_string().contains("gallery_fixtures"));
-    assert_eq!(seq_pulled.load(Ordering::SeqCst), 3);
-    assert_eq!(
-        seq_deserialized.load(Ordering::SeqCst),
-        2,
-        "entry #3 must be rejected before invoking its deserializer"
-    );
 
-    let map_pulled = Arc::new(AtomicUsize::new(0));
-    let map_deserialized = Arc::new(AtomicUsize::new(0));
-    let map_de = CountingCatalogDeserializer {
-        total_entries: 100_000,
-        pulled: Arc::clone(&map_pulled),
-        deserialized: Arc::clone(&map_deserialized),
-        as_map: true,
-        mismatch_key: false,
-    };
-    let map_err = GalleryCatalog::deserialize_with_limits(map_de, tight_limits)
-        .expect_err("map stream exceeding max_fixtures must fail closed");
-    assert!(map_err.to_string().contains("gallery_fixtures"));
-    assert_eq!(map_pulled.load(Ordering::SeqCst), 3);
-    assert_eq!(
-        map_deserialized.load(Ordering::SeqCst),
-        2,
-        "map key #3 must be rejected before invoking its deserializer"
-    );
-
-    // Valid legacy map format round-trips cleanly and rejects mismatched map keys.
-    let valid_map_de = CountingCatalogDeserializer {
-        total_entries: 2,
-        pulled: Arc::new(AtomicUsize::new(0)),
-        deserialized: Arc::new(AtomicUsize::new(0)),
-        as_map: true,
-        mismatch_key: false,
-    };
-    let from_map = GalleryCatalog::deserialize_with_limits(valid_map_de, tight_limits)
-        .expect("bounded legacy map deserializes");
-    assert_eq!(from_map.len(), 2);
-
-    let mismatched_map_de = CountingCatalogDeserializer {
-        total_entries: 1,
-        pulled: Arc::new(AtomicUsize::new(0)),
-        deserialized: Arc::new(AtomicUsize::new(0)),
-        as_map: true,
-        mismatch_key: true,
-    };
-    assert!(
-        GalleryCatalog::deserialize_with_limits(mismatched_map_de, tight_limits)
-            .expect_err("mismatched map key fails")
-            .to_string()
-            .contains("catalog map key does not match")
-    );
-
-    // 3. Raw JSON deserialization enforces every field, fixture, and catalog cap with typed errors.
+    // 2. Raw JSON deserialization enforces every field, fixture, and catalog cap with typed errors.
     let too_many_json = json!({
         "fixtures": [
             fixture_json_value(0),
@@ -1003,24 +725,7 @@ fn gallery_raw_catalog_deserialization_enforces_limits_streaming_before_allocati
         })
     ));
 
-    // 4. Direct serde_json::from_str::<GalleryFixture> and GalleryVariantSpec enforce default bounds.
-    let huge_fixture_json = json!({
-        "id": "x".repeat(MAX_GALLERY_FIXTURE_ID_BYTES + 1),
-        "surface": "tool",
-        "label": "ok",
-        "args": {}
-    })
-    .to_string();
-    assert!(serde_json::from_str::<GalleryFixture>(&huge_fixture_json).is_err());
-
-    let huge_variant_json = json!({
-        "label": "v0",
-        "body_lines": vec!["x"; MAX_GALLERY_LINES_PER_VARIANT + 1]
-    })
-    .to_string();
-    assert!(serde_json::from_str::<GalleryVariantSpec>(&huge_variant_json).is_err());
-
-    // 5. Duplicate keys inside `args` / `streaming_args` are rejected fail-closed so catalog byte
+    // 3. Duplicate keys inside `args` / `streaming_args` are rejected fail-closed so catalog byte
     //    accounting and JSON round-trip `PartialEq` remain strictly consistent.
     let dup_args_json =
         r#"{"fixtures":[{"id":"dup_k","surface":"tool","label":"Dup","args":{"k":1,"k":2}}]}"#;

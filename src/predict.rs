@@ -43,10 +43,10 @@ pub use self::{
         mask_non_prose, prose_fraction, prose_words,
     },
     web::{
-        MAX_WEB_PRIOR_BIGRAMS, MAX_WEB_PRIOR_DICT_BYTES, MAX_WEB_PRIOR_DICT_WORDS,
-        MAX_WEB_PRIOR_HEAP_BYTES, MAX_WEB_PRIOR_WORD_BYTES, MAX_WEB_PRIOR_WORD_TEXT_BYTES,
-        MAX_WEB_PRIOR_WORDS, MIN_WEB_PRIOR_HEAP_BYTES, WebBigramEntry, WebPrior, WebPriorLimits,
-        WebUnigramEntry,
+        MAX_WEB_PRIOR_BIGRAM_TEXT_BYTES, MAX_WEB_PRIOR_BIGRAMS, MAX_WEB_PRIOR_DICT_BYTES,
+        MAX_WEB_PRIOR_DICT_WORDS, MAX_WEB_PRIOR_HEAP_BYTES, MAX_WEB_PRIOR_WORD_BYTES,
+        MAX_WEB_PRIOR_WORD_TEXT_BYTES, MAX_WEB_PRIOR_WORDS, MIN_WEB_PRIOR_HEAP_BYTES,
+        WebBigramEntry, WebPrior, WebPriorLimits, WebUnigramEntry,
     },
 };
 

@@ -32,6 +32,9 @@ pub const MAX_WEB_PRIOR_WORD_TEXT_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum bigram entries accepted by [`WebPrior::from_entries`] (`CS-37`).
 pub const MAX_WEB_PRIOR_BIGRAMS: usize = 500_000;
 
+/// Maximum aggregate UTF-8 bytes across all bigram contexts and followers (`CS-37`).
+pub const MAX_WEB_PRIOR_BIGRAM_TEXT_BYTES: usize = 32 * 1024 * 1024;
+
 /// Maximum dictionary-only entries accepted by [`WebPrior::from_entries`] (`CS-37`).
 pub const MAX_WEB_PRIOR_DICT_WORDS: usize = 250_000;
 
@@ -51,6 +54,7 @@ pub struct WebPriorLimits {
     pub max_word_bytes: usize,
     pub max_word_text_bytes: usize,
     pub max_bigrams: usize,
+    pub max_bigram_text_bytes: usize,
     pub max_dict_words: usize,
     pub max_dict_bytes: usize,
     pub max_heap_bytes: usize,
@@ -63,6 +67,7 @@ impl Default for WebPriorLimits {
             max_word_bytes: MAX_WEB_PRIOR_WORD_BYTES,
             max_word_text_bytes: MAX_WEB_PRIOR_WORD_TEXT_BYTES,
             max_bigrams: MAX_WEB_PRIOR_BIGRAMS,
+            max_bigram_text_bytes: MAX_WEB_PRIOR_BIGRAM_TEXT_BYTES,
             max_dict_words: MAX_WEB_PRIOR_DICT_WORDS,
             max_dict_bytes: MAX_WEB_PRIOR_DICT_BYTES,
             max_heap_bytes: MAX_WEB_PRIOR_HEAP_BYTES,
@@ -96,6 +101,12 @@ impl WebPriorLimits {
             self.max_bigrams,
             1,
             MAX_WEB_PRIOR_BIGRAMS,
+        )?;
+        check_range(
+            "web_prior.max_bigram_text_bytes",
+            self.max_bigram_text_bytes,
+            4,
+            MAX_WEB_PRIOR_BIGRAM_TEXT_BYTES,
         )?;
         check_range(
             "web_prior.max_dict_words",
@@ -381,6 +392,7 @@ impl WebPrior {
                 ));
             }
         }
+        let mut bigram_text_bytes = 0usize;
         for bigram in bigrams {
             if !bigram.probability.is_finite() || !(0.0..=1.0).contains(&bigram.probability) {
                 return Err(DevToolsError::InvalidConfig {
@@ -400,6 +412,16 @@ impl WebPrior {
                     "web_prior_word_bytes",
                     bigram.follower.len(),
                     limits.max_word_bytes,
+                ));
+            }
+            bigram_text_bytes = bigram_text_bytes
+                .saturating_add(bigram.context.len())
+                .saturating_add(bigram.follower.len());
+            if bigram_text_bytes > limits.max_bigram_text_bytes {
+                return Err(budget_exceeded(
+                    "web_prior_bigram_text_bytes",
+                    bigram_text_bytes,
+                    limits.max_bigram_text_bytes,
                 ));
             }
         }
