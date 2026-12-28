@@ -661,6 +661,213 @@ async fn sigusr2_handler_enforces_single_flight_ready_guard_and_confined_request
     assert!(!verify_ready_record(&signal_dir, 42_424, 1_700_000_000_000).expect("removed"));
 }
 
+#[tokio::test]
+async fn sigusr2_handler_redacts_and_sanitizes_done_fields_on_success_error_and_malformed_requests()
+{
+    let dir = TempDir::new().expect("temp dir");
+    let signal_dir = dir.path().join("signals");
+    let reports_dir = dir.path().join("reports");
+    std::fs::create_dir_all(&signal_dir).expect("create signal dir");
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(1_700_000_000_000));
+
+    let custom_secret = "tenant-signal-secret-424242";
+    let custom_path = "/srv/private-signal-vault";
+    let redactor = DiagnosticRedactor::with_rules(
+        vec![
+            RedactionRuleSpec::secret(custom_secret),
+            RedactionRuleSpec::private_path(custom_path),
+        ],
+        4_096,
+    )
+    .expect("custom redactor");
+
+    let handler = Sigusr2DebugHandler::with_identity(
+        77_777,
+        1_700_000_000_000,
+        signal_dir.clone(),
+        reports_dir.clone(),
+        Arc::clone(&clock),
+    )
+    .with_redactor(redactor);
+
+    // 1. Success path: secrets, private paths, split-by-ANSI secrets, and terminal escapes in
+    //    request id, output path, and summary must all be scrubbed in returned & persisted output.
+    std::fs::write(
+        handler.request_path(),
+        format!(
+            "{{\"action\":\"report\",\"id\":\"req-sk-proj-idsecret1234567890-{custom_secret}-\\u001b[31m\\u202e\"}}"
+        ),
+    )
+    .expect("write success request");
+
+    let success_res = handler
+        .handle_signal_once(|_, _| async move {
+            Ok(DebugActionOutput {
+                path: PathBuf::from(format!(
+                    "/home/alice/reports/{custom_path}/bundle-sk-ant-pathsecret123456-\x1b]0;spoof\x07.tar.gz"
+                )),
+                summary: Some(format!(
+                    "done Bearer tok_summarysecret998877 db=postgres://admin:dbpass99@db.local/app \
+                     split=sk-\x1b[0mant-splitsecret1234567890 custom={custom_secret} \u{202E}ok"
+                )),
+            })
+        })
+        .await
+        .expect("handler ok")
+        .expect("result present");
+    assert!(success_res.ok);
+    let done_success = std::fs::read_to_string(handler.done_path()).expect("read done success");
+    assert_eq!(
+        parse_debug_result(&done_success).expect("parse done success"),
+        success_res
+    );
+    for forbidden in [
+        "sk-proj-idsecret1234567890",
+        "sk-ant-pathsecret123456",
+        "tok_summarysecret998877",
+        "dbpass99",
+        "sk-ant-splitsecret1234567890",
+        custom_secret,
+        custom_path,
+        "/home/alice",
+        "\x1b",
+        "\u{202E}",
+        "\x07",
+    ] {
+        assert!(
+            !done_success.contains(forbidden),
+            "secret or escape `{forbidden:?}` leaked in success <pid>.done: {done_success}"
+        );
+    }
+    assert!(done_success.contains("[REDACTED]"));
+    assert!(done_success.contains("[REDACTED_PATH]"));
+
+    // 2. Executor error path: secrets/paths/escapes in error string and request id are scrubbed.
+    std::fs::write(
+        handler.request_path(),
+        "{\"action\":\"profile\",\"id\":\"err-ghp_reqidsecret1234567890\"}",
+    )
+    .expect("write error request");
+    let err_res = handler
+        .handle_signal_once(|_, _| async move {
+            Err(DevToolsError::InvalidConfig {
+                field: "profile",
+                reason: format!(
+                    "failed using sk-ant-execerrsecret1234567890 at /Users/bob/key {custom_secret} \x1b[31mboom\u{202E}"
+                ),
+            })
+        })
+        .await
+        .expect("handler ok")
+        .expect("error result present");
+    assert!(!err_res.ok);
+    let done_err = std::fs::read_to_string(handler.done_path()).expect("read done err");
+    assert_eq!(
+        parse_debug_result(&done_err).expect("parse done err"),
+        err_res
+    );
+    for forbidden in [
+        "ghp_reqidsecret1234567890",
+        "sk-ant-execerrsecret1234567890",
+        "/Users/bob",
+        custom_secret,
+        "\x1b",
+        "\u{202E}",
+    ] {
+        assert!(
+            !done_err.contains(forbidden),
+            "secret or escape `{forbidden:?}` leaked in error <pid>.done: {done_err}"
+        );
+    }
+
+    // 3. Malformed request path: secrets in malformed JSON / unknown action / request id are scrubbed.
+    std::fs::write(
+        handler.request_path(),
+        format!(
+            "{{\"action\":\"sk-ant-badactionsecret1234567890\",\"id\":\"bad-Bearer tok_malformed998877-{custom_secret}-\\u001b[31m\"}}"
+        ),
+    )
+    .expect("write malformed request");
+    let malformed_res = handler
+        .handle_signal_once(|_, _| async {
+            Ok(DebugActionOutput {
+                path: PathBuf::from("unused"),
+                summary: None,
+            })
+        })
+        .await
+        .expect("handler catches malformed request")
+        .expect("malformed result present");
+    assert!(!malformed_res.ok);
+    let done_malformed = std::fs::read_to_string(handler.done_path()).expect("read done malformed");
+    assert_eq!(
+        parse_debug_result(&done_malformed).expect("parse done malformed"),
+        malformed_res
+    );
+    for forbidden in [
+        "sk-ant-badactionsecret1234567890",
+        "tok_malformed998877",
+        custom_secret,
+        "\x1b",
+    ] {
+        assert!(
+            !done_malformed.contains(forbidden),
+            "secret or escape `{forbidden:?}` leaked in malformed <pid>.done: {done_malformed}"
+        );
+    }
+
+    // 3b. Malformed JSON with unknown field carrying a secret must not leak via serde error text.
+    std::fs::write(
+        handler.request_path(),
+        "{\"action\":\"report\",\"sk-ant-unknownfieldsecret1234567890\":1}",
+    )
+    .expect("write unknown-field request");
+    let unknown_field_res = handler
+        .handle_signal_once(|_, _| async {
+            Ok(DebugActionOutput {
+                path: PathBuf::from("unused"),
+                summary: None,
+            })
+        })
+        .await
+        .expect("handler catches unknown field")
+        .expect("unknown field result present");
+    assert!(!unknown_field_res.ok);
+    let done_unknown = std::fs::read_to_string(handler.done_path()).expect("read done unknown");
+    assert!(!done_unknown.contains("sk-ant-unknownfieldsecret1234567890"));
+    assert!(done_unknown.contains("[REDACTED]"));
+
+    // 4. Default handler (without explicit with_redactor) still enforces structural redaction.
+    let default_handler = Sigusr2DebugHandler::with_identity(
+        77_778,
+        1_700_000_000_000,
+        signal_dir,
+        reports_dir,
+        clock,
+    );
+    std::fs::write(
+        default_handler.request_path(),
+        "{\"action\":\"memory\",\"id\":\"default-sk-proj-structsecret123456\"}",
+    )
+    .expect("write default handler request");
+    let default_res = default_handler
+        .handle_signal_once(|_, _| async {
+            Ok(DebugActionOutput {
+                path: PathBuf::from("/home/carol/mem.json"),
+                summary: Some("ok sk-ant-defaultsecret1234567890".to_owned()),
+            })
+        })
+        .await
+        .expect("default handler ok")
+        .expect("result present");
+    assert!(default_res.ok);
+    let done_default =
+        std::fs::read_to_string(default_handler.done_path()).expect("read done default");
+    assert!(!done_default.contains("sk-proj-structsecret123456"));
+    assert!(!done_default.contains("sk-ant-defaultsecret1234567890"));
+    assert!(!done_default.contains("/home/carol"));
+}
+
 #[test]
 fn debug_report_bundle_enforces_entry_count_and_byte_budgets_fail_closed() {
     let redactor = DiagnosticRedactor::new().expect("redactor");

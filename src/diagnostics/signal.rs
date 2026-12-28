@@ -16,10 +16,10 @@ use std::{
 
 use oms_platform_fs_safe::ConfinedRoot;
 use oms_platform_user::private;
-use oms_sdk::{Clock, SystemClock};
+use oms_sdk::{Clock, SystemClock, sanitize_terminal_text};
 use serde::{Deserialize, Serialize};
 
-use crate::error::DevToolsError;
+use crate::{diagnostics::redaction::DiagnosticRedactor, error::DevToolsError};
 
 /// All supported live debug actions.
 pub const DEBUG_ACTIONS: [DebugAction; 3] = [
@@ -34,8 +34,20 @@ pub const DEFAULT_PROFILE_SECONDS: u32 = 10;
 /// Maximum profile duration accepted by [`parse_debug_request`] (`CS-37`).
 pub const MAX_PROFILE_SECONDS: u32 = 600;
 
-/// Maximum byte size accepted for `<pid>.json` or `<pid>.ready` control files (`CS-37`).
+/// Maximum byte size accepted for `<pid>.json`, `<pid>.ready`, or `<pid>.done` control files (`CS-37`).
 const MAX_SIGNAL_CONTROL_BYTES: usize = 16 * 1024;
+
+/// Maximum UTF-8 byte length persisted for `DebugResult::action`.
+const MAX_DONE_ACTION_BYTES: usize = 64;
+
+/// Maximum UTF-8 byte length persisted for `DebugResult::id`.
+const MAX_DONE_ID_BYTES: usize = 256;
+
+/// Maximum UTF-8 byte length persisted for `DebugResult::path`.
+const MAX_DONE_PATH_BYTES: usize = 2_048;
+
+/// Maximum UTF-8 byte length persisted for `DebugResult::summary` or `DebugResult::error`.
+const MAX_DONE_TEXT_BYTES: usize = 4_096;
 
 /// Debug action invoked on a live process over the signal file protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -226,6 +238,7 @@ pub struct Sigusr2DebugHandler {
     reports_dir: PathBuf,
     busy: Arc<AtomicBool>,
     clock: Arc<dyn Clock>,
+    redactor: Option<DiagnosticRedactor>,
 }
 
 impl std::fmt::Debug for Sigusr2DebugHandler {
@@ -237,6 +250,7 @@ impl std::fmt::Debug for Sigusr2DebugHandler {
             .field("signal_dir", &self.signal_dir)
             .field("reports_dir", &self.reports_dir)
             .field("busy", &self.busy.load(Ordering::Acquire))
+            .field("has_custom_redactor", &self.redactor.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -253,6 +267,7 @@ impl Sigusr2DebugHandler {
             reports_dir,
             busy: Arc::new(AtomicBool::new(false)),
             clock,
+            redactor: None,
         }
     }
 
@@ -271,7 +286,15 @@ impl Sigusr2DebugHandler {
             reports_dir,
             busy: Arc::new(AtomicBool::new(false)),
             clock,
+            redactor: None,
         }
+    }
+
+    /// Attach an explicit instance-scoped [`DiagnosticRedactor`] applied to every field
+    /// returned by [`Self::handle_signal_once`] and persisted to `<pid>.done`.
+    pub fn with_redactor(mut self, redactor: DiagnosticRedactor) -> Self {
+        self.redactor = Some(redactor);
+        self
     }
 
     /// Path to `<pid>.json` request file.
@@ -371,10 +394,18 @@ impl Sigusr2DebugHandler {
             flag: Arc::clone(&self.busy),
         };
 
+        let default_redactor;
+        let redactor = if let Some(custom) = &self.redactor {
+            custom
+        } else {
+            default_redactor = DiagnosticRedactor::new()?;
+            &default_redactor
+        };
+
         let raw_request = self.take_request_file()?;
         let extracted_id = raw_request.as_deref().and_then(extract_request_id);
 
-        let result = match parse_debug_request(raw_request.as_deref()) {
+        let raw_result = match parse_debug_request(raw_request.as_deref()) {
             Ok(request) => {
                 let action_name = request.action.as_str().to_owned();
                 let req_id = request.id.clone();
@@ -407,6 +438,8 @@ impl Sigusr2DebugHandler {
             },
         };
 
+        let result = scrub_debug_result(redactor, raw_result)?;
+
         private::create_dir_all(&self.signal_dir).map_err(|source| DevToolsError::Io {
             context: "sigusr2.create_signal_dir",
             source,
@@ -417,6 +450,13 @@ impl Sigusr2DebugHandler {
                 source,
             })?;
         payload.push(b'\n');
+        if payload.len() > MAX_SIGNAL_CONTROL_BYTES {
+            return Err(DevToolsError::BudgetExceeded {
+                resource: "debug_result_bytes",
+                observed: u64::try_from(payload.len()).unwrap_or(u64::MAX),
+                max: u64::try_from(MAX_SIGNAL_CONTROL_BYTES).unwrap_or(u64::MAX),
+            });
+        }
         private::replace_file(&self.done_path(), &payload).map_err(|source| DevToolsError::Io {
             context: "sigusr2.write_done",
             source,
@@ -485,4 +525,80 @@ impl Sigusr2DebugHandler {
 fn extract_request_id(raw: &str) -> Option<String> {
     let parsed = serde_json::from_str::<serde_json::Value>(raw).ok()?;
     parsed.get("id")?.as_str().map(str::to_owned)
+}
+
+fn scrub_debug_result(
+    redactor: &DiagnosticRedactor,
+    raw: DebugResult,
+) -> Result<DebugResult, DevToolsError> {
+    let action = scrub_done_field(redactor, &raw.action, MAX_DONE_ACTION_BYTES, true)?;
+    let path = raw
+        .path
+        .map(|raw_path| {
+            scrub_done_field(
+                redactor,
+                &raw_path.to_string_lossy(),
+                MAX_DONE_PATH_BYTES,
+                true,
+            )
+            .map(PathBuf::from)
+        })
+        .transpose()?;
+    let summary = raw
+        .summary
+        .map(|text| scrub_done_field(redactor, &text, MAX_DONE_TEXT_BYTES, false))
+        .transpose()?;
+    let error = raw
+        .error
+        .map(|text| scrub_done_field(redactor, &text, MAX_DONE_TEXT_BYTES, false))
+        .transpose()?;
+    let id = raw
+        .id
+        .map(|req_id| scrub_done_field(redactor, &req_id, MAX_DONE_ID_BYTES, true))
+        .transpose()?;
+
+    Ok(DebugResult {
+        ok: raw.ok,
+        action,
+        path,
+        summary,
+        error,
+        id,
+    })
+}
+
+fn scrub_done_field(
+    redactor: &DiagnosticRedactor,
+    raw: &str,
+    max_bytes: usize,
+    single_line: bool,
+) -> Result<String, DevToolsError> {
+    // Redact before sanitizing so explicit/structural rules match raw input, sanitize terminal
+    // escape and bidi controls, then redact again so secrets split across escapes are scrubbed.
+    let pass_one = redactor.redact_text(raw)?;
+    let mut sanitized = sanitize_terminal_text(&pass_one);
+    if single_line {
+        sanitized = sanitized.replace(['\n', '\t'], " ");
+    }
+    let pass_two = redactor.redact_text(&sanitized)?;
+    Ok(truncate_utf8_with_ellipsis(&pass_two, max_bytes))
+}
+
+fn truncate_utf8_with_ellipsis(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    if max_bytes <= 3 {
+        let mut cut = max_bytes;
+        while cut > 0 && !text.is_char_boundary(cut) {
+            cut = cut.saturating_sub(1);
+        }
+        return text.get(..cut).unwrap_or("").to_owned();
+    }
+    let mut cut = max_bytes.saturating_sub(3);
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut = cut.saturating_sub(1);
+    }
+    let prefix = text.get(..cut).unwrap_or("");
+    format!("{prefix}...")
 }

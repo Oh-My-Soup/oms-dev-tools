@@ -24,8 +24,9 @@ pub use self::{
     metrics::{
         BenchBudget, BenchMetrics, DEFAULT_BENCH_CONCURRENCY, DEFAULT_BENCH_MAX_OUTPUT_TOKENS,
         DEFAULT_BENCH_MAX_PREFILL_BYTES, DEFAULT_BENCH_MAX_REQUESTS, DEFAULT_BENCH_TIMEOUT_MS,
-        MAX_BENCH_CONCURRENCY, MAX_BENCH_OUTPUT_TOKENS, MAX_BENCH_PREFILL_BYTES,
-        MAX_BENCH_REQUESTS, MAX_BENCH_TIMEOUT_MS, MetricDistribution, compute_distribution,
+        InstantMonotonicClock, MAX_BENCH_CONCURRENCY, MAX_BENCH_OUTPUT_TOKENS,
+        MAX_BENCH_PREFILL_BYTES, MAX_BENCH_REQUESTS, MAX_BENCH_TIMEOUT_MS, ManualMonotonicClock,
+        MetricDistribution, MonotonicClock, compute_distribution,
     },
     size_bench::{
         CorpusProfile, FactProbe, FactProbeOutcome, LogLinearCalibration, SizeBenchConfig,

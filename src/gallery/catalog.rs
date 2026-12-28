@@ -1,6 +1,9 @@
-//! Curated fixture catalog for the offline visual renderer gallery.
+//! Curated fixture catalog for the offline visual renderer gallery with strict `CS-37` bounds.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -9,6 +12,42 @@ use crate::{error::DevToolsError, num::usize_to_u64_sat};
 
 /// Maximum fixtures permitted in a single [`GalleryCatalog`] (`CS-37`).
 pub const MAX_GALLERY_FIXTURES: usize = 512;
+
+/// Maximum UTF-8 byte length of a fixture identifier (`CS-37`).
+pub const MAX_GALLERY_FIXTURE_ID_BYTES: usize = 128;
+
+/// Maximum UTF-8 byte length of a fixture or variant label (`CS-37`).
+pub const MAX_GALLERY_LABEL_BYTES: usize = 256;
+
+/// Maximum static variants permitted in a single fixture (`CS-37`).
+pub const MAX_GALLERY_VARIANTS_PER_FIXTURE: usize = 32;
+
+/// Maximum lines permitted in a variant's `body_lines` or `expanded_lines` (`CS-37`).
+pub const MAX_GALLERY_LINES_PER_VARIANT: usize = 64;
+
+/// Maximum UTF-8 byte length of a single static variant line (`CS-37`).
+pub const MAX_GALLERY_LINE_BYTES: usize = 1_024;
+
+/// Maximum serialized JSON byte length of `args` or `streaming_args` (`CS-37`).
+pub const MAX_GALLERY_ARGS_BYTES: usize = 8 * 1024;
+
+/// Maximum JSON container nesting depth in `args` or `streaming_args` (`CS-37`).
+pub const MAX_GALLERY_ARGS_DEPTH: usize = 16;
+
+/// Maximum UTF-8 byte length of `success_output` or `error_output` (`CS-37`).
+pub const MAX_GALLERY_OUTPUT_BYTES: usize = 16 * 1024;
+
+/// Maximum aggregate payload byte footprint of a single fixture (`CS-37`).
+pub const MAX_GALLERY_FIXTURE_BYTES: usize = 32 * 1024;
+
+/// Maximum aggregate payload byte footprint across an entire [`GalleryCatalog`] (`CS-37`).
+pub const MAX_GALLERY_CATALOG_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum aggregate static variants across an entire [`GalleryCatalog`] (`CS-37`).
+pub const MAX_GALLERY_CATALOG_VARIANTS: usize = 4_096;
+
+/// Maximum aggregate static lines across an entire [`GalleryCatalog`] (`CS-37`).
+pub const MAX_GALLERY_CATALOG_LINES: usize = 16_384;
 
 /// Gallery surfaces in stable product presentation order.
 pub const GALLERY_SURFACES: [GallerySurface; 3] = [
@@ -24,6 +63,145 @@ pub const GALLERY_STATES: [GalleryState; 4] = [
     GalleryState::Success,
     GalleryState::Error,
 ];
+
+/// Validated per-field, per-fixture, and catalog-total bounds for [`GalleryCatalog`] (`CS-37`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GalleryCatalogLimits {
+    pub max_fixtures: usize,
+    pub max_id_bytes: usize,
+    pub max_label_bytes: usize,
+    pub max_variants_per_fixture: usize,
+    pub max_lines_per_variant: usize,
+    pub max_line_bytes: usize,
+    pub max_args_bytes: usize,
+    pub max_args_depth: usize,
+    pub max_output_bytes: usize,
+    pub max_fixture_bytes: usize,
+    pub max_catalog_bytes: usize,
+    pub max_catalog_variants: usize,
+    pub max_catalog_lines: usize,
+}
+
+impl Default for GalleryCatalogLimits {
+    fn default() -> Self {
+        Self {
+            max_fixtures: MAX_GALLERY_FIXTURES,
+            max_id_bytes: MAX_GALLERY_FIXTURE_ID_BYTES,
+            max_label_bytes: MAX_GALLERY_LABEL_BYTES,
+            max_variants_per_fixture: MAX_GALLERY_VARIANTS_PER_FIXTURE,
+            max_lines_per_variant: MAX_GALLERY_LINES_PER_VARIANT,
+            max_line_bytes: MAX_GALLERY_LINE_BYTES,
+            max_args_bytes: MAX_GALLERY_ARGS_BYTES,
+            max_args_depth: MAX_GALLERY_ARGS_DEPTH,
+            max_output_bytes: MAX_GALLERY_OUTPUT_BYTES,
+            max_fixture_bytes: MAX_GALLERY_FIXTURE_BYTES,
+            max_catalog_bytes: MAX_GALLERY_CATALOG_BYTES,
+            max_catalog_variants: MAX_GALLERY_CATALOG_VARIANTS,
+            max_catalog_lines: MAX_GALLERY_CATALOG_LINES,
+        }
+    }
+}
+
+impl GalleryCatalogLimits {
+    /// Validate limits fail-closed against hard `CS-37` maxima.
+    pub fn validate(&self) -> Result<(), DevToolsError> {
+        check_limit("max_fixtures", self.max_fixtures, 1, MAX_GALLERY_FIXTURES)?;
+        check_limit(
+            "max_id_bytes",
+            self.max_id_bytes,
+            1,
+            MAX_GALLERY_FIXTURE_ID_BYTES,
+        )?;
+        check_limit(
+            "max_label_bytes",
+            self.max_label_bytes,
+            1,
+            MAX_GALLERY_LABEL_BYTES,
+        )?;
+        check_limit(
+            "max_variants_per_fixture",
+            self.max_variants_per_fixture,
+            1,
+            MAX_GALLERY_VARIANTS_PER_FIXTURE,
+        )?;
+        check_limit(
+            "max_lines_per_variant",
+            self.max_lines_per_variant,
+            1,
+            MAX_GALLERY_LINES_PER_VARIANT,
+        )?;
+        check_limit(
+            "max_line_bytes",
+            self.max_line_bytes,
+            1,
+            MAX_GALLERY_LINE_BYTES,
+        )?;
+        check_limit(
+            "max_args_bytes",
+            self.max_args_bytes,
+            2,
+            MAX_GALLERY_ARGS_BYTES,
+        )?;
+        check_limit(
+            "max_args_depth",
+            self.max_args_depth,
+            1,
+            MAX_GALLERY_ARGS_DEPTH,
+        )?;
+        check_limit(
+            "max_output_bytes",
+            self.max_output_bytes,
+            1,
+            MAX_GALLERY_OUTPUT_BYTES,
+        )?;
+        check_limit(
+            "max_fixture_bytes",
+            self.max_fixture_bytes,
+            16,
+            MAX_GALLERY_FIXTURE_BYTES,
+        )?;
+        check_limit(
+            "max_catalog_bytes",
+            self.max_catalog_bytes,
+            16,
+            MAX_GALLERY_CATALOG_BYTES,
+        )?;
+        check_limit(
+            "max_catalog_variants",
+            self.max_catalog_variants,
+            1,
+            MAX_GALLERY_CATALOG_VARIANTS,
+        )?;
+        check_limit(
+            "max_catalog_lines",
+            self.max_catalog_lines,
+            1,
+            MAX_GALLERY_CATALOG_LINES,
+        )?;
+        if self.max_fixture_bytes > self.max_catalog_bytes {
+            return Err(DevToolsError::InvalidConfig {
+                field: "max_fixture_bytes",
+                reason: "must not exceed max_catalog_bytes".to_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
+fn check_limit(
+    field: &'static str,
+    value: usize,
+    min: usize,
+    max: usize,
+) -> Result<(), DevToolsError> {
+    if value < min || value > max {
+        return Err(DevToolsError::InvalidConfig {
+            field,
+            reason: format!("must be in {min}..={max}, got {value}"),
+        });
+    }
+    Ok(())
+}
 
 /// Top-level surface rendered by the gallery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -151,6 +329,14 @@ pub struct GalleryVariantSpec {
     pub expanded_lines: Vec<String>,
 }
 
+/// Measured footprint of a validated [`GalleryFixture`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct FixtureUsage {
+    bytes: usize,
+    variants: usize,
+    lines: usize,
+}
+
 /// Deterministic fixture definition for one gallery entry.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GalleryFixture {
@@ -218,18 +404,290 @@ impl GalleryFixture {
             format!("{} — {}", self.id, self.label)
         }
     }
+
+    /// Validate this fixture against default [`GalleryCatalogLimits`] fail-closed (`CS-37`).
+    pub fn validate(&self) -> Result<(), DevToolsError> {
+        let _usage = self.validate_with_limits(&GalleryCatalogLimits::default())?;
+        Ok(())
+    }
+
+    fn validate_with_limits(
+        &self,
+        limits: &GalleryCatalogLimits,
+    ) -> Result<FixtureUsage, DevToolsError> {
+        if self.id.trim().is_empty() {
+            return Err(DevToolsError::InvalidConfig {
+                field: "fixture.id",
+                reason: "fixture id must not be empty".to_owned(),
+            });
+        }
+        if self.id.bytes().any(|byte| byte == 0) {
+            return Err(DevToolsError::InvalidConfig {
+                field: "fixture.id",
+                reason: "fixture id must not contain NUL bytes".to_owned(),
+            });
+        }
+        check_budget(
+            "gallery_fixture_id_bytes",
+            self.id.len(),
+            limits.max_id_bytes,
+        )?;
+        check_budget(
+            "gallery_fixture_label_bytes",
+            self.label.len(),
+            limits.max_label_bytes,
+        )?;
+
+        let streaming_args_bytes = match &self.streaming_args {
+            Some(value) => validate_json_args(
+                value,
+                limits.max_args_bytes,
+                limits.max_args_depth,
+                "gallery_fixture_args_bytes",
+            )?,
+            None => 0,
+        };
+        let args_bytes = validate_json_args(
+            &self.args,
+            limits.max_args_bytes,
+            limits.max_args_depth,
+            "gallery_fixture_args_bytes",
+        )?;
+        check_budget(
+            "gallery_fixture_output_bytes",
+            self.success_output.len(),
+            limits.max_output_bytes,
+        )?;
+        check_budget(
+            "gallery_fixture_output_bytes",
+            self.error_output.len(),
+            limits.max_output_bytes,
+        )?;
+        check_budget(
+            "gallery_fixture_variants",
+            self.variants.len(),
+            limits.max_variants_per_fixture,
+        )?;
+
+        let mut total_bytes = self
+            .id
+            .len()
+            .saturating_add(self.label.len())
+            .saturating_add(streaming_args_bytes)
+            .saturating_add(args_bytes)
+            .saturating_add(self.success_output.len())
+            .saturating_add(self.error_output.len());
+        let mut total_lines = 0usize;
+
+        for variant in &self.variants {
+            check_budget(
+                "gallery_variant_label_bytes",
+                variant.label.len(),
+                limits.max_label_bytes,
+            )?;
+            check_budget(
+                "gallery_variant_lines",
+                variant.body_lines.len(),
+                limits.max_lines_per_variant,
+            )?;
+            check_budget(
+                "gallery_variant_lines",
+                variant.expanded_lines.len(),
+                limits.max_lines_per_variant,
+            )?;
+            total_bytes = total_bytes.saturating_add(variant.label.len());
+            for line in variant
+                .body_lines
+                .iter()
+                .chain(variant.expanded_lines.iter())
+            {
+                check_budget("gallery_line_bytes", line.len(), limits.max_line_bytes)?;
+                total_bytes = total_bytes.saturating_add(line.len());
+                total_lines = total_lines.saturating_add(1);
+            }
+        }
+
+        check_budget(
+            "gallery_fixture_bytes",
+            total_bytes,
+            limits.max_fixture_bytes,
+        )?;
+        Ok(FixtureUsage {
+            bytes: total_bytes,
+            variants: self.variants.len(),
+            lines: total_lines,
+        })
+    }
+}
+
+struct BoundedJsonCounter {
+    written: usize,
+    observed: usize,
+    max_bytes: usize,
+    exceeded: bool,
+}
+
+impl io::Write for BoundedJsonCounter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let next = self.written.saturating_add(buf.len());
+        if next > self.max_bytes {
+            self.observed = next;
+            self.exceeded = true;
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "gallery json args byte budget exceeded",
+            ));
+        }
+        self.written = next;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn validate_json_args(
+    value: &serde_json::Value,
+    max_bytes: usize,
+    max_depth: usize,
+    resource: &'static str,
+) -> Result<usize, DevToolsError> {
+    let mut stack = vec![(value, 0usize)];
+    while let Some((node, depth)) = stack.pop() {
+        if depth > max_depth {
+            return Err(DevToolsError::BudgetExceeded {
+                resource: "gallery_fixture_args_depth",
+                observed: usize_to_u64_sat(depth),
+                max: usize_to_u64_sat(max_depth),
+            });
+        }
+        match node {
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    stack.push((item, depth.saturating_add(1)));
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for child in map.values() {
+                    stack.push((child, depth.saturating_add(1)));
+                }
+            }
+            serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Number(_)
+            | serde_json::Value::String(_) => {}
+        }
+    }
+
+    let mut counter = BoundedJsonCounter {
+        written: 0,
+        observed: 0,
+        max_bytes,
+        exceeded: false,
+    };
+    match serde_json::to_writer(&mut counter, value) {
+        Ok(()) => Ok(counter.written),
+        Err(_) if counter.exceeded => Err(DevToolsError::BudgetExceeded {
+            resource,
+            observed: usize_to_u64_sat(counter.observed),
+            max: usize_to_u64_sat(max_bytes),
+        }),
+        Err(source) => Err(DevToolsError::Json {
+            context: "gallery.fixture_args",
+            source,
+        }),
+    }
+}
+
+fn check_budget(resource: &'static str, observed: usize, max: usize) -> Result<(), DevToolsError> {
+    if observed > max {
+        return Err(DevToolsError::BudgetExceeded {
+            resource,
+            observed: usize_to_u64_sat(observed),
+            max: usize_to_u64_sat(max),
+        });
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct RawGalleryCatalog {
+    fixtures: BTreeMap<(GallerySurface, String), GalleryFixture>,
 }
 
 /// Registry of offline visual fixtures ordered deterministically by `(surface, id)`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawGalleryCatalog")]
 pub struct GalleryCatalog {
     fixtures: BTreeMap<(GallerySurface, String), GalleryFixture>,
+    #[serde(skip)]
+    usage_by_key: BTreeMap<(GallerySurface, String), FixtureUsage>,
+    #[serde(skip)]
+    limits: GalleryCatalogLimits,
+    #[serde(skip)]
+    total_bytes: usize,
+    #[serde(skip)]
+    total_variants: usize,
+    #[serde(skip)]
+    total_lines: usize,
+}
+
+impl TryFrom<RawGalleryCatalog> for GalleryCatalog {
+    type Error = DevToolsError;
+
+    fn try_from(raw: RawGalleryCatalog) -> Result<Self, Self::Error> {
+        let mut catalog = Self::new();
+        for ((key_surface, key_id), fixture) in raw.fixtures {
+            if fixture.surface != key_surface || fixture.id != key_id {
+                return Err(DevToolsError::InvalidConfig {
+                    field: "fixtures",
+                    reason: "catalog map key does not match fixture surface and id".to_owned(),
+                });
+            }
+            catalog.register(fixture)?;
+        }
+        Ok(catalog)
+    }
 }
 
 impl GalleryCatalog {
-    /// Create an empty gallery catalog.
+    /// Create an empty gallery catalog using default [`GalleryCatalogLimits`].
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Create an empty gallery catalog enforcing custom validated [`GalleryCatalogLimits`].
+    pub fn with_limits(limits: GalleryCatalogLimits) -> Result<Self, DevToolsError> {
+        limits.validate()?;
+        Ok(Self {
+            fixtures: BTreeMap::new(),
+            usage_by_key: BTreeMap::new(),
+            limits,
+            total_bytes: 0,
+            total_variants: 0,
+            total_lines: 0,
+        })
+    }
+
+    /// Borrow the active catalog resource limits.
+    pub const fn limits(&self) -> &GalleryCatalogLimits {
+        &self.limits
+    }
+
+    /// Total validated payload bytes stored across all registered fixtures.
+    pub const fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    /// Total static variants stored across all registered fixtures.
+    pub const fn total_variants(&self) -> usize {
+        self.total_variants
+    }
+
+    /// Total static lines stored across all registered fixtures.
+    pub const fn total_lines(&self) -> usize {
+        self.total_lines
     }
 
     /// Create a catalog populated with built-in OMS tool, composer, and segment fixtures.
@@ -328,34 +786,61 @@ impl GalleryCatalog {
             ),
         ];
         for fixture in builtins {
-            let key = (fixture.surface, fixture.id.clone());
-            catalog.fixtures.insert(key, fixture);
+            drop(catalog.register(fixture));
         }
         catalog
     }
 
-    /// Register or replace a fixture, enforcing [`MAX_GALLERY_FIXTURES`] (`CS-37`).
+    /// Register or replace a fixture, enforcing all per-field, per-fixture, and catalog-total
+    /// byte and count limits fail-closed (`CS-37`).
     pub fn register(&mut self, fixture: GalleryFixture) -> Result<(), DevToolsError> {
-        if fixture.id.trim().is_empty() {
-            return Err(DevToolsError::InvalidConfig {
-                field: "fixture.id",
-                reason: "fixture id must not be empty".to_owned(),
-            });
-        }
+        let new_usage = fixture.validate_with_limits(&self.limits)?;
         let key = (fixture.surface, fixture.id.clone());
-        let next_len = if self.fixtures.contains_key(&key) {
+        let old_usage = self.usage_by_key.get(&key).copied().unwrap_or_default();
+        let replacing = self.fixtures.contains_key(&key);
+
+        let next_len = if replacing {
             self.fixtures.len()
         } else {
             self.fixtures.len().saturating_add(1)
         };
-        if next_len > MAX_GALLERY_FIXTURES {
-            return Err(DevToolsError::BudgetExceeded {
-                resource: "gallery_fixtures",
-                observed: usize_to_u64_sat(next_len),
-                max: usize_to_u64_sat(MAX_GALLERY_FIXTURES),
-            });
-        }
-        self.fixtures.insert(key, fixture);
+        check_budget("gallery_fixtures", next_len, self.limits.max_fixtures)?;
+
+        let next_bytes = self
+            .total_bytes
+            .saturating_sub(old_usage.bytes)
+            .saturating_add(new_usage.bytes);
+        check_budget(
+            "gallery_catalog_bytes",
+            next_bytes,
+            self.limits.max_catalog_bytes,
+        )?;
+
+        let next_variants = self
+            .total_variants
+            .saturating_sub(old_usage.variants)
+            .saturating_add(new_usage.variants);
+        check_budget(
+            "gallery_catalog_variants",
+            next_variants,
+            self.limits.max_catalog_variants,
+        )?;
+
+        let next_lines = self
+            .total_lines
+            .saturating_sub(old_usage.lines)
+            .saturating_add(new_usage.lines);
+        check_budget(
+            "gallery_catalog_lines",
+            next_lines,
+            self.limits.max_catalog_lines,
+        )?;
+
+        self.fixtures.insert(key.clone(), fixture);
+        self.usage_by_key.insert(key, new_usage);
+        self.total_bytes = next_bytes;
+        self.total_variants = next_variants;
+        self.total_lines = next_lines;
         Ok(())
     }
 

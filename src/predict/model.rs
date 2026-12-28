@@ -1,46 +1,50 @@
 //! Personal interpolated absolute-discounting word trigram model state.
 //!
 //! Pure Rust, 100% instance-scoped (`CS-21`), zero Apple `AppKit` FFI (`CS-22`), with
-//! vocabulary hygiene (Damerau-1 canonicalization and habitual slip shadowing).
+//! vocabulary hygiene (Damerau-1 canonicalization and habitual slip shadowing) and strict
+//! pre-allocation resource limits (`CS-37`).
 
 use std::sync::Arc;
 
-use crate::predict::{
-    hygiene::{for_each_neighbour, for_each_slip},
-    params::{NgramParams, SessionCache, plain_suffix},
-    prose,
-    structures::{FastMap, Fenwick, Followers, IdTable, MaxTree},
-    text::{BOS, ContextSlot, case_tail_into, context_before, lowercase_into},
-    vocab::Vocab,
-    web::{NO_SLOT, WebPrior},
+use crate::{
+    error::DevToolsError,
+    predict::{
+        limits::{budget_exceeded, estimate_initial_model_heap_bytes, vec_push_growth_bytes},
+        params::{NgramParams, SessionCache, plain_suffix},
+        prose::{self, ProseWord},
+        structures::{FastMap, Fenwick, Followers, IdTable, MaxTree},
+        text::{BOS, ContextSlot, case_tail_into, context_before, lowercase_into},
+        vocab::Vocab,
+        web::{NO_SLOT, WebPrior},
+    },
 };
 
 /// Sentinel ID meaning absent / unresolved.
 pub const NONE: u32 = u32::MAX;
 
 /// Flag: trusted real spelling (dictionary or frequent web word).
-const TRUSTED: u8 = 1;
+pub(crate) const TRUSTED: u8 = 1;
 
 /// Flag: habitual slip of a real word the user types; suppressed from suggestions.
-const SHADOWED: u8 = 2;
+pub(crate) const SHADOWED: u8 = 2;
 
 /// Flag: another misspelling in the vocabulary is one slip away from this word.
-const WATCH: u8 = 4;
+pub(crate) const WATCH: u8 = 4;
 
 /// Words shorter than this (in Unicode scalars) are never folded or shadowed.
-const HYGIENE_MIN_CHARS: usize = 5;
+pub(crate) const HYGIENE_MIN_CHARS: usize = 5;
 
 /// Overflow size triggering vocabulary compaction into the sorted base.
 const COMPACT_AT: usize = 4_096;
 
 #[derive(Default)]
-struct LearnScratch {
-    chars: Vec<char>,
-    buf: String,
-    found: Vec<u32>,
+pub(crate) struct LearnScratch {
+    pub(crate) chars: Vec<char>,
+    pub(crate) buf: String,
+    pub(crate) found: Vec<u32>,
     prev_prev: String,
     prev: String,
-    word: String,
+    pub(crate) word: String,
     tail: String,
     folds: Vec<(u32, u32)>,
 }
@@ -53,13 +57,13 @@ pub struct NgramModel {
     pub count: Vec<f64>,
     pub raw: Vec<u32>,
     pub web_id: Vec<u32>,
-    flags: Vec<u8>,
+    pub(crate) flags: Vec<u8>,
     pub ctx_slot: Vec<u32>,
     pub followers: Vec<Followers>,
     pub total: f64,
     pub web_to_id: Vec<u32>,
-    fenwick: Fenwick,
-    max_tree: MaxTree,
+    pub(crate) fenwick: Fenwick,
+    pub(crate) max_tree: MaxTree,
     pub pairs: IdTable<u32>,
     pub pair_total: Vec<f64>,
     pub pair_types: Vec<u32>,
@@ -68,7 +72,9 @@ pub struct NgramModel {
     pub session: SessionCache,
     pub bos: u32,
     pub version: u64,
-    scratch: LearnScratch,
+    pub(crate) base_prior_words: usize,
+    pub(crate) bigram_count: usize,
+    pub(crate) scratch: LearnScratch,
 }
 
 impl NgramModel {
@@ -77,12 +83,111 @@ impl NgramModel {
         Self::with_words(params, web, Vec::new())
     }
 
-    /// Construct a model whose sorted base holds `web`, `BOS`, and `extra`.
-    pub fn with_words(params: NgramParams, web: Arc<WebPrior>, mut extra: Vec<&str>) -> Self {
-        extra.push(BOS);
-        extra.retain(|word| web.words.find(word).is_none());
+    /// Construct a validated fresh model fail-closed before allocation (`CS-37`).
+    pub fn try_new(params: NgramParams, web: Arc<WebPrior>) -> Result<Self, DevToolsError> {
+        Self::try_with_words(params, web, Vec::new())
+    }
+
+    /// Construct a validated model whose sorted base holds `web`, `BOS`, and `extra`,
+    /// failing closed before allocation if word length, vocabulary, or heap caps are exceeded.
+    pub fn try_with_words(
+        params: NgramParams,
+        web: Arc<WebPrior>,
+        mut extra: Vec<&str>,
+    ) -> Result<Self, DevToolsError> {
+        params.validate()?;
+        let limits = params.limits;
+        for &word in &extra {
+            if word.is_empty() {
+                return Err(DevToolsError::InvalidConfig {
+                    field: "extra_words",
+                    reason: "vocabulary word must not be empty".to_owned(),
+                });
+            }
+            if word != BOS && word.len() > limits.max_word_bytes {
+                return Err(budget_exceeded(
+                    "ngram_word_bytes",
+                    word.len(),
+                    limits.max_word_bytes,
+                ));
+            }
+        }
+        extra.retain(|&word| word != BOS && web.words.find(word).is_none());
         extra.sort_unstable();
         extra.dedup();
+        if extra.len() > limits.max_vocab_words {
+            return Err(budget_exceeded(
+                "ngram_vocab_words",
+                extra.len(),
+                limits.max_vocab_words,
+            ));
+        }
+
+        let has_bos_in_web = web.words.find(BOS).is_some();
+        let base_prior_words = web.len().saturating_add(usize::from(!has_bos_in_web));
+        let total_vocab_len = base_prior_words.saturating_add(extra.len());
+        let extra_text_bytes: usize = extra
+            .iter()
+            .fold(0usize, |acc, word| acc.saturating_add(word.len()));
+        let web_text_bytes = (0..web.len()).fold(0usize, |acc, idx| {
+            acc.saturating_add(web.words.get(idx).len())
+        });
+        let total_text_bytes = web_text_bytes
+            .saturating_add(if has_bos_in_web { 0 } else { BOS.len() })
+            .saturating_add(extra_text_bytes);
+        let estimated_heap =
+            estimate_initial_model_heap_bytes(total_vocab_len, total_text_bytes, web.len());
+        if estimated_heap > limits.max_heap_bytes {
+            return Err(budget_exceeded(
+                "ngram_heap_bytes",
+                estimated_heap,
+                limits.max_heap_bytes,
+            ));
+        }
+
+        if !has_bos_in_web {
+            extra.push(BOS);
+            extra.sort_unstable();
+        }
+        let model = Self::build_unchecked(params, web, extra, base_prior_words);
+        if model.heap_bytes() > limits.max_heap_bytes {
+            return Err(budget_exceeded(
+                "ngram_heap_bytes",
+                model.heap_bytes(),
+                limits.max_heap_bytes,
+            ));
+        }
+        Ok(model)
+    }
+
+    /// Construct a model whose sorted base holds `web`, `BOS`, and bounded `extra`.
+    pub fn with_words(params: NgramParams, web: Arc<WebPrior>, mut extra: Vec<&str>) -> Self {
+        let max_word_bytes = params.limits.max_word_bytes;
+        let max_vocab_words = params.limits.max_vocab_words;
+        extra.retain(|&word| {
+            !word.is_empty()
+                && word != BOS
+                && word.len() <= max_word_bytes
+                && web.words.find(word).is_none()
+        });
+        extra.sort_unstable();
+        extra.dedup();
+        extra.truncate(max_vocab_words);
+        let has_bos_in_web = web.words.find(BOS).is_some();
+        let base_prior_words = web.len().saturating_add(usize::from(!has_bos_in_web));
+        if !has_bos_in_web {
+            extra.push(BOS);
+            extra.sort_unstable();
+        }
+        Self::build_unchecked(params, web, extra, base_prior_words)
+    }
+
+    fn build_unchecked(
+        params: NgramParams,
+        web: Arc<WebPrior>,
+        extra: Vec<&str>,
+        base_prior_words: usize,
+    ) -> Self {
         let mut web_words = (0..web.len()).map(|idx| web.words.get(idx)).peekable();
         let mut extra_words = extra.into_iter().peekable();
         let merged = std::iter::from_fn(|| match (web_words.peek(), extra_words.peek()) {
@@ -132,18 +237,45 @@ impl NgramModel {
             web_to_id,
             fenwick: Fenwick::default(),
             max_tree: MaxTree::default(),
-            pairs: IdTable::with_capacity(256),
+            pairs: IdTable::with_capacity(16),
             pair_total: Vec::new(),
             pair_types: Vec::new(),
-            tri: IdTable::with_capacity(256),
+            tri: IdTable::with_capacity(16),
             tails: FastMap::default(),
             session: SessionCache::default(),
             bos,
             version: 0,
+            base_prior_words,
+            bigram_count: 0,
             scratch: LearnScratch::default(),
         };
         model.rebuild_ranges();
         model
+    }
+
+    /// Number of learned vocabulary words beyond the shared web prior and `BOS`.
+    pub fn learned_vocab_len(&self) -> usize {
+        self.vocab.len().saturating_sub(self.base_prior_words)
+    }
+
+    /// Total number of stored bigram follower entries across all contexts.
+    pub const fn bigram_count(&self) -> usize {
+        self.bigram_count
+    }
+
+    /// Number of distinct trigram context pairs `(u, v)`.
+    pub fn trigram_pair_count(&self) -> usize {
+        self.pair_total.len()
+    }
+
+    /// Number of distinct trigram entries `(u, v, w)`.
+    pub const fn trigram_count(&self) -> usize {
+        self.tri.len()
+    }
+
+    /// Number of distinct words tracked in the case-tail map.
+    pub fn tail_word_count(&self) -> usize {
+        self.tails.len()
     }
 
     /// Web unigram share `p0(id)`.
@@ -162,22 +294,6 @@ impl NgramModel {
                 .copied()
                 .unwrap_or(0.0)
         }
-    }
-
-    /// Rebuild Fenwick and max segment trees over the sorted vocabulary base.
-    pub fn rebuild_ranges(&mut self) {
-        let base = self.vocab.base_len();
-        self.fenwick =
-            Fenwick::new((0..base).map(|idx| self.count.get(idx).copied().unwrap_or(0.0)));
-        let mu1 = self.params.mu1;
-        let scores: Vec<f64> = (0..base)
-            .map(|idx| {
-                let id = u32::try_from(idx).unwrap_or(0);
-                let cnt = self.count.get(idx).copied().unwrap_or(0.0);
-                mu1.mul_add(self.p0(id), cnt)
-            })
-            .collect();
-        self.max_tree = MaxTree::new(scores);
     }
 
     /// Unigram count sum over base IDs `[lo, hi)`.
@@ -230,33 +346,14 @@ impl NgramModel {
         }
     }
 
-    /// Refill the session cache from restored prompt word IDs (oldest first).
+    /// Refill the session cache from restored prompt word IDs (oldest first) within bounds.
     pub fn restore_session(&mut self, prompts: Vec<Vec<u32>>) {
         let mut session = SessionCache::default();
+        let max_words = self.params.limits.max_prompt_words;
         for prompt in prompts {
-            session.push(prompt, self.params.session_prompts, &self.vocab);
+            session.push_bounded(prompt, self.params.session_prompts, max_words, &self.vocab);
         }
         self.session = session;
-    }
-
-    /// Recompute vocabulary hygiene flags after restoring a snapshot.
-    pub fn sweep_hygiene(&mut self) {
-        for flag in &mut self.flags {
-            *flag &= TRUSTED;
-        }
-        if !self.params.canonicalize {
-            return;
-        }
-        for idx in 0..self.vocab.len() {
-            if let Ok(id) = u32::try_from(idx) {
-                if !self.trusted(id)
-                    && self.raw.get(idx).copied().unwrap_or(0) > 0
-                    && self.vocab.word(id).chars().count() >= HYGIENE_MIN_CHARS
-                {
-                    self.refresh_shadow(id);
-                }
-            }
-        }
     }
 
     /// Follower list of context word `ctx_id`, if any.
@@ -291,10 +388,42 @@ impl NgramModel {
         }
     }
 
-    /// Learn from one submitted prompt.
-    pub fn learn(&mut self, prompt: &str) {
-        self.version = self.version.saturating_add(1);
+    /// Learn from one submitted prompt, rejecting prompts exceeding configured byte/word caps
+    /// fail-closed before allocating (`CS-37`).
+    pub fn try_learn(&mut self, prompt: &str) -> Result<(), DevToolsError> {
+        let limits = self.params.limits;
+        if prompt.len() > limits.max_prompt_bytes {
+            return Err(budget_exceeded(
+                "ngram_prompt_bytes",
+                prompt.len(),
+                limits.max_prompt_bytes,
+            ));
+        }
         let words = prose::prose_words(prompt);
+        if words.len() > limits.max_prompt_words {
+            return Err(budget_exceeded(
+                "ngram_prompt_words",
+                words.len(),
+                limits.max_prompt_words,
+            ));
+        }
+        self.learn_bounded_words(prompt, &words);
+        Ok(())
+    }
+
+    /// Learn from one submitted prompt within configured resource bounds (`CS-37`).
+    pub fn learn(&mut self, prompt: &str) {
+        let limits = self.params.limits;
+        if prompt.len() > limits.max_prompt_bytes {
+            return;
+        }
+        let mut words = prose::prose_words(prompt);
+        words.truncate(limits.max_prompt_words);
+        self.learn_bounded_words(prompt, &words);
+    }
+
+    fn learn_bounded_words(&mut self, prompt: &str, words: &[ProseWord]) {
+        self.version = self.version.saturating_add(1);
         if words.is_empty() {
             return;
         }
@@ -304,26 +433,35 @@ impl NgramModel {
         if weight <= 0.0 {
             return;
         }
+        let max_word_bytes = self.params.limits.max_word_bytes;
+        let max_prompt_words = self.params.limits.max_prompt_words;
         self.scratch.folds.clear();
         let mut session_words = Vec::new();
+        let mut pruned_this_prompt = false;
 
-        for span in &words {
+        for span in words {
             let Some(surface) = prompt.get(span.start..span.end) else {
                 continue;
             };
+            if surface.len() > max_word_bytes {
+                continue;
+            }
             let mut prev_prev = std::mem::take(&mut self.scratch.prev_prev);
             let mut prev = std::mem::take(&mut self.scratch.prev);
             let ctx = context_before(prompt, span.start, &mut prev_prev, &mut prev);
-            let uid = self.event_context(ctx.prev_prev, &prev_prev);
-            let vid = self.event_context(ctx.prev, &prev);
+            let uid = self.event_context(ctx.prev_prev, &prev_prev, &mut pruned_this_prompt);
+            let vid = self.event_context(ctx.prev, &prev, &mut pruned_this_prompt);
             self.scratch.prev_prev = prev_prev;
             self.scratch.prev = prev;
 
             let mut lower = std::mem::take(&mut self.scratch.word);
             lowercase_into(surface, &mut lower);
-            let original = self.intern(&lower);
+            let maybe_original = self.try_intern(&lower, &mut pruned_this_prompt);
             self.scratch.word = lower;
 
+            let Some(original) = maybe_original else {
+                continue;
+            };
             let target = if learnable {
                 self.canonical(original)
             } else {
@@ -332,7 +470,7 @@ impl NgramModel {
             if target != original {
                 self.scratch.folds.push((original, target));
             }
-            self.add(uid, vid, surface, target, weight);
+            self.add(uid, vid, surface, target, weight, &mut pruned_this_prompt);
 
             if learnable {
                 if let Ok(target_idx) = usize::try_from(target) {
@@ -349,145 +487,32 @@ impl NgramModel {
                     }
                     self.touch_hygiene(original);
                 }
-                session_words.push(target);
+                if self.params.session_prompts > 0 && session_words.len() < max_prompt_words {
+                    session_words.push(target);
+                }
             }
         }
 
-        if learnable {
+        if learnable && self.params.session_prompts > 0 && !session_words.is_empty() {
             let capacity = self.params.session_prompts;
             let mut current = std::mem::take(&mut self.session);
-            current.push(session_words, capacity, &self.vocab);
+            current.push_bounded(session_words, capacity, max_prompt_words, &self.vocab);
             self.session = current;
+            while self.heap_bytes() > self.params.limits.max_heap_bytes {
+                let mut current = std::mem::take(&mut self.session);
+                let popped = current.pop_oldest(&self.vocab);
+                self.session = current;
+                if !popped {
+                    self.session = SessionCache::default();
+                    break;
+                }
+            }
         }
-        if self.vocab.overflow_len() >= COMPACT_AT {
+        if self.vocab.overflow_len() >= COMPACT_AT
+            && self.projected_compaction_heap() <= self.params.limits.max_heap_bytes
+        {
             self.compact();
         }
-    }
-
-    /// Fold overflow words back into the sorted base and renumber all tables.
-    pub fn compact(&mut self) {
-        let (vocab, remap) = self.vocab.compacted();
-        let new_len = vocab.len();
-        self.raw = permute_vec(&self.raw, &remap, new_len, 0);
-        self.web_id = permute_vec(&self.web_id, &remap, new_len, NONE);
-        self.ctx_slot = permute_vec(&self.ctx_slot, &remap, new_len, NONE);
-        self.count = permute_vec(&self.count, &remap, new_len, 0.0);
-        self.flags = permute_vec(&self.flags, &remap, new_len, 0);
-
-        for word_id in &mut self.web_to_id {
-            if *word_id != NONE {
-                if let Some(&mapped) = usize::try_from(*word_id)
-                    .ok()
-                    .and_then(|idx| remap.get(idx))
-                {
-                    *word_id = mapped;
-                }
-            }
-        }
-        if let Some(&mapped_bos) = usize::try_from(self.bos)
-            .ok()
-            .and_then(|idx| remap.get(idx))
-        {
-            self.bos = mapped_bos;
-        }
-
-        let mut order = Vec::new();
-        for list in &mut self.followers {
-            order.clear();
-            for (&old_id, &cnt) in list.ids.iter().zip(&list.counts) {
-                if let Some(&mapped) = usize::try_from(old_id).ok().and_then(|idx| remap.get(idx)) {
-                    order.push((mapped, cnt));
-                }
-            }
-            order.sort_unstable_by_key(|&(id, _)| id);
-            list.ids.clear();
-            list.counts.clear();
-            for &(id, cnt) in &order {
-                list.ids.push(id);
-                list.counts.push(cnt);
-            }
-        }
-
-        let mut pairs = IdTable::with_capacity(self.pairs.len());
-        for (key, pair_idx) in self.pairs.iter() {
-            let old_u = usize::try_from(key >> 32).unwrap_or(0);
-            let old_v = usize::try_from(key & 0xffff_ffff).unwrap_or(0);
-            if let (Some(&new_u), Some(&new_v)) = (remap.get(old_u), remap.get(old_v)) {
-                let new_key = (u64::from(new_u) << 32) | u64::from(new_v);
-                pairs.update(new_key, |slot| *slot = pair_idx);
-            }
-        }
-        self.pairs = pairs;
-
-        let mut tri = IdTable::with_capacity(self.tri.len());
-        for (key, cnt) in self.tri.iter() {
-            let old_w = usize::try_from(key & 0xffff_ffff).unwrap_or(0);
-            if let Some(&new_w) = remap.get(old_w) {
-                let new_key = (key & !0xffff_ffff) | u64::from(new_w);
-                tri.update(new_key, |slot| *slot = cnt);
-            }
-        }
-        self.tri = tri;
-
-        self.tails = std::mem::take(&mut self.tails)
-            .into_iter()
-            .filter_map(|(old_id, forms)| {
-                let mapped = usize::try_from(old_id)
-                    .ok()
-                    .and_then(|idx| remap.get(idx))?;
-                Some((*mapped, forms))
-            })
-            .collect();
-        self.vocab = vocab;
-        let mut session = std::mem::take(&mut self.session);
-        session.remap(&remap, &self.vocab);
-        self.session = session;
-        self.rebuild_ranges();
-        self.version = self.version.saturating_add(1);
-    }
-
-    /// Prune paste-only trigrams (weighted count `< 1.0`) and empty trigram contexts.
-    pub fn prune_trigrams(&mut self) {
-        let mut renumber = vec![NONE; self.pair_total.len()];
-        let mut totals = Vec::new();
-        let mut types = Vec::new();
-        let kept = self.tri.iter().filter(|&(_, cnt)| cnt >= 1.0).count();
-        let mut tri = IdTable::with_capacity(kept);
-
-        for (key, cnt) in self.tri.iter().filter(|&(_, cnt)| cnt >= 1.0) {
-            let Ok(pair_idx) = usize::try_from(key >> 32) else {
-                continue;
-            };
-            let current_new = renumber.get(pair_idx).copied().unwrap_or(NONE);
-            let mapped_pair = if current_new == NONE {
-                let next_id = u32::try_from(totals.len()).unwrap_or(0);
-                if let Some(slot) = renumber.get_mut(pair_idx) {
-                    *slot = next_id;
-                }
-                totals.push(self.pair_total.get(pair_idx).copied().unwrap_or(0.0));
-                types.push(self.pair_types.get(pair_idx).copied().unwrap_or(0));
-                next_id
-            } else {
-                current_new
-            };
-            let new_key = (u64::from(mapped_pair) << 32) | (key & 0xffff_ffff);
-            tri.update(new_key, |slot| *slot = cnt);
-        }
-
-        self.tri = tri;
-        self.pair_total = totals;
-        self.pair_types = types;
-        let mut pairs = IdTable::with_capacity(self.pair_total.len());
-        for (key, pair_idx) in self.pairs.iter() {
-            if let Ok(idx) = usize::try_from(pair_idx) {
-                let mapped = renumber.get(idx).copied().unwrap_or(NONE);
-                if mapped != NONE {
-                    pairs.update(key, |slot| *slot = mapped);
-                }
-            }
-        }
-        self.pairs = pairs;
-        self.version = self.version.saturating_add(1);
     }
 
     /// Probability of observing the typed case tail given `id`.
@@ -550,46 +575,27 @@ impl NgramModel {
         plain_suffix(word.get(head_end..).unwrap_or(""), typed, prefix_chars)
     }
 
-    /// Estimated heap bytes held by the learned model (excluding shared [`WebPrior`]).
-    pub fn heap_bytes(&self) -> usize {
-        let per_id = self
-            .count
-            .capacity()
-            .saturating_mul(8)
-            .saturating_add(self.raw.capacity().saturating_mul(4))
-            .saturating_add(self.web_id.capacity().saturating_mul(4))
-            .saturating_add(self.flags.capacity())
-            .saturating_add(self.ctx_slot.capacity().saturating_mul(4))
-            .saturating_add(self.web_to_id.capacity().saturating_mul(4));
-        let followers: usize = self
-            .followers
-            .iter()
-            .map(|list| list.heap_bytes().saturating_add(size_of::<Followers>()))
-            .sum();
-        let tails: usize = self
-            .tails
-            .values()
-            .map(|forms| {
-                forms
-                    .iter()
-                    .map(|(form, _)| form.len().saturating_add(24))
-                    .sum::<usize>()
-                    .saturating_add(48)
-            })
-            .sum();
-        per_id
-            .saturating_add(self.vocab.heap_bytes())
-            .saturating_add(followers)
-            .saturating_add(self.fenwick.heap_bytes())
-            .saturating_add(self.max_tree.heap_bytes())
-            .saturating_add(self.pairs.heap_bytes())
-            .saturating_add(self.pair_total.capacity().saturating_mul(8))
-            .saturating_add(self.pair_types.capacity().saturating_mul(4))
-            .saturating_add(self.tri.heap_bytes())
-            .saturating_add(tails)
-    }
-
-    fn intern(&mut self, word: &str) -> u32 {
+    fn try_intern(&mut self, word: &str, pruned: &mut bool) -> Option<u32> {
+        if let Some(existing) = self.vocab.find(word) {
+            return Some(existing);
+        }
+        let limits = self.params.limits;
+        if word.is_empty()
+            || word.len() > limits.max_word_bytes
+            || self.learned_vocab_len() >= limits.max_vocab_words
+        {
+            return None;
+        }
+        let needed = self.projected_intern_delta(word.len());
+        if !self.fits_heap_budget(needed) {
+            if !*pruned && !self.tri.is_empty() {
+                *pruned = true;
+                self.prune_trigrams();
+            }
+            if !self.fits_heap_budget(self.projected_intern_delta(word.len())) {
+                return None;
+            }
+        }
         let (id, fresh) = self.vocab.intern(word);
         if fresh {
             let trusted = self.web.trusted(word, None);
@@ -600,209 +606,15 @@ impl NgramModel {
             self.ctx_slot.push(NONE);
             self.link_slips(id);
         }
-        id
+        Some(id)
     }
 
-    fn link_slips(&mut self, id: u32) {
-        let word_chars = self.vocab.word(id).chars().count();
-        if word_chars.saturating_add(1) < HYGIENE_MIN_CHARS {
-            return;
-        }
-        let is_trusted = self.trusted(id);
-        if !is_trusted && word_chars < HYGIENE_MIN_CHARS {
-            return;
-        }
-        let mut found = std::mem::take(&mut self.scratch.found);
-        found.clear();
-        self.collect_slips(id, &mut found);
-        for &other in &found {
-            if is_trusted {
-                if !self.trusted(other)
-                    && self.vocab.word(other).chars().count() >= HYGIENE_MIN_CHARS
-                {
-                    if let Ok(idx) = usize::try_from(id) {
-                        if let Some(flag) = self.flags.get_mut(idx) {
-                            *flag |= WATCH;
-                        }
-                    }
-                }
-            } else if self.trusted(other) {
-                if let Ok(other_idx) = usize::try_from(other) {
-                    if let Some(flag) = self.flags.get_mut(other_idx) {
-                        *flag |= WATCH;
-                    }
-                }
-            }
-        }
-        self.scratch.found = found;
-    }
-
-    fn collect_slips(&mut self, id: u32, out: &mut Vec<u32>) {
-        let LearnScratch {
-            chars, buf, word, ..
-        } = &mut self.scratch;
-        word.clear();
-        word.push_str(self.vocab.word(id));
-        let vocab = &self.vocab;
-        for_each_slip(word, chars, buf, |candidate| {
-            if let Some(other) = vocab.find(candidate) {
-                if !out.contains(&other) {
-                    out.push(other);
-                }
-            }
-        });
-    }
-
-    fn refresh_shadow(&mut self, id: u32) {
-        let mut found = std::mem::take(&mut self.scratch.found);
-        found.clear();
-        self.collect_slips(id, &mut found);
-        let raw_count = usize::try_from(id)
-            .ok()
-            .and_then(|idx| self.raw.get(idx))
-            .copied()
-            .unwrap_or(0);
-        let floor = (f64::from(raw_count) / 3.0).max(3.0);
-        let hit = found.iter().any(|&other| {
-            let other_raw = usize::try_from(other)
-                .ok()
-                .and_then(|idx| self.raw.get(idx))
-                .copied()
-                .unwrap_or(0);
-            self.trusted(other) && f64::from(other_raw) >= floor
-        });
-        for &other in &found {
-            if self.trusted(other) {
-                if let Ok(other_idx) = usize::try_from(other) {
-                    if let Some(flag) = self.flags.get_mut(other_idx) {
-                        *flag |= WATCH;
-                    }
-                }
-            }
-        }
-        self.scratch.found = found;
-        if let Ok(idx) = usize::try_from(id) {
-            if let Some(flag) = self.flags.get_mut(idx) {
-                if hit {
-                    *flag |= SHADOWED;
-                } else {
-                    *flag &= !SHADOWED;
-                }
-            }
-        }
-    }
-
-    fn touch_hygiene(&mut self, id: u32) {
-        if !self.params.canonicalize {
-            return;
-        }
-        let flag = usize::try_from(id)
-            .ok()
-            .and_then(|idx| self.flags.get(idx))
-            .copied()
-            .unwrap_or(0);
-        if flag & TRUSTED == 0 {
-            if self.vocab.word(id).chars().count() >= HYGIENE_MIN_CHARS {
-                self.refresh_shadow(id);
-            }
-            return;
-        }
-        if flag & WATCH == 0 {
-            return;
-        }
-        let mut found = std::mem::take(&mut self.scratch.found);
-        found.clear();
-        self.collect_slips(id, &mut found);
-        let neighbours: Vec<u32> = found
-            .iter()
-            .copied()
-            .filter(|&other| {
-                let other_raw = usize::try_from(other)
-                    .ok()
-                    .and_then(|idx| self.raw.get(idx))
-                    .copied()
-                    .unwrap_or(0);
-                !self.trusted(other)
-                    && other_raw > 0
-                    && self.vocab.word(other).chars().count() >= HYGIENE_MIN_CHARS
-            })
-            .collect();
-        self.scratch.found = found;
-        for other in neighbours {
-            self.refresh_shadow(other);
-        }
-    }
-
-    fn canonical(&mut self, id: u32) -> u32 {
-        if !self.params.canonicalize
-            || self.trusted(id)
-            || self.vocab.word(id).chars().count() < HYGIENE_MIN_CHARS
-        {
-            return id;
-        }
-        let curr_raw = usize::try_from(id)
-            .ok()
-            .and_then(|idx| self.raw.get(idx))
-            .copied()
-            .unwrap_or(0);
-        let next_raw = curr_raw.saturating_add(1);
-        let allow_web = curr_raw < self.params.canon_max_count;
-        let ratio = self.params.canon_ratio;
-
-        let LearnScratch {
-            chars, buf, word, ..
-        } = &mut self.scratch;
-        word.clear();
-        word.push_str(self.vocab.word(id));
-        let mut best = id;
-        let mut best_score = 0.0;
-        let (vocab, raws, web_id, flags, web) =
-            (&self.vocab, &self.raw, &self.web_id, &self.flags, &self.web);
-
-        for_each_neighbour(word, chars, buf, |candidate| {
-            let Some(other) = vocab.find(candidate) else {
-                return;
-            };
-            let Ok(other_idx) = usize::try_from(other) else {
-                return;
-            };
-            let other_raw = raws.get(other_idx).copied().unwrap_or(0);
-            let is_trusted = flags.get(other_idx).copied().unwrap_or(0) & TRUSTED != 0;
-            let wid = web_id.get(other_idx).copied().unwrap_or(NONE);
-            let web_count = if wid == NONE {
-                0.0
-            } else {
-                usize::try_from(wid)
-                    .ok()
-                    .and_then(|idx| web.count.get(idx))
-                    .copied()
-                    .unwrap_or(0.0)
-            };
-            let score = if other_raw > 0 {
-                if other_raw < ratio.saturating_mul(next_raw) || (!is_trusted && other_raw < 10) {
-                    return;
-                }
-                f64::from(other_raw).mul_add(1e12, web_count)
-            } else {
-                if !allow_web || wid == NONE || !is_trusted {
-                    return;
-                }
-                web_count
-            };
-            if score > best_score {
-                best_score = score;
-                best = other;
-            }
-        });
-        best
-    }
-
-    fn event_context(&mut self, slot: ContextSlot, word: &str) -> Option<u32> {
+    fn event_context(&mut self, slot: ContextSlot, word: &str, pruned: &mut bool) -> Option<u32> {
         match slot {
             ContextSlot::None => None,
             ContextSlot::Bos => Some(self.bos),
             ContextSlot::Word => {
-                let id = self.intern(word);
+                let id = self.try_intern(word, pruned)?;
                 Some(
                     self.scratch
                         .folds
@@ -821,6 +633,7 @@ impl NgramModel {
         surface: &str,
         word_id: u32,
         weight: f64,
+        pruned: &mut bool,
     ) {
         if let Ok(idx) = usize::try_from(word_id) {
             if let Some(slot) = self.count.get_mut(idx) {
@@ -842,85 +655,275 @@ impl NgramModel {
         let Ok(prev_idx) = usize::try_from(prev_id) else {
             return;
         };
-        let mut slot = self.ctx_slot.get(prev_idx).copied().unwrap_or(NONE);
-        if slot == NONE {
-            slot = u32::try_from(self.followers.len()).unwrap_or(0);
-            self.followers.push(Followers::default());
-            if let Some(ctx_entry) = self.ctx_slot.get_mut(prev_idx) {
-                *ctx_entry = slot;
-            }
-        }
-        if let Ok(slot_idx) = usize::try_from(slot) {
-            if let Some(list) = self.followers.get_mut(slot_idx) {
-                list.add(word_id, weight);
-            }
+        if !self.add_bigram(prev_idx, word_id, weight) {
+            return;
         }
 
         let Some(prev_prev_id) = prev_prev else {
             return;
         };
-        let pair_key = (u64::from(prev_prev_id) << 32) | u64::from(prev_id);
-        let next_pair_id = u32::try_from(self.pair_total.len()).unwrap_or(0);
-        let (pair_slot, fresh_pair) = self.pairs.update(pair_key, |slot_val| {
-            if *slot_val == 0 && self.pair_total.is_empty() {
-                *slot_val = 0;
-            }
-        });
-        let pair = if fresh_pair {
-            self.pairs
-                .update(pair_key, |slot_val| *slot_val = next_pair_id);
-            self.pair_total.push(0.0);
-            self.pair_types.push(0);
-            usize::try_from(next_pair_id).unwrap_or(0)
-        } else {
-            usize::try_from(pair_slot).unwrap_or(0)
-        };
+        self.add_trigram(prev_prev_id, prev_id, word_id, weight, pruned);
+    }
 
-        let tri_key = (u64::try_from(pair).unwrap_or(0) << 32) | u64::from(word_id);
-        let (_, fresh_tri) = self.tri.update(tri_key, |slot_val| *slot_val += weight);
-        if fresh_tri {
-            if let Some(type_slot) = self.pair_types.get_mut(pair) {
-                *type_slot = type_slot.saturating_add(1);
+    fn add_bigram(&mut self, prev_idx: usize, word_id: u32, weight: f64) -> bool {
+        let limits = self.params.limits;
+        let slot = self.ctx_slot.get(prev_idx).copied().unwrap_or(NONE);
+        if slot == NONE {
+            if self.bigram_count >= limits.max_bigrams {
+                return false;
+            }
+            let growth = vec_push_growth_bytes(
+                self.followers.len(),
+                self.followers.capacity(),
+                size_of::<Followers>(),
+            )
+            .saturating_add(size_of::<Followers>())
+            .saturating_add(48);
+            if !self.fits_heap_budget(growth) {
+                return false;
+            }
+            let next_slot = u32::try_from(self.followers.len()).unwrap_or(0);
+            let mut list = Followers::default();
+            let inserted = list.add(word_id, weight);
+            self.followers.push(list);
+            if let Some(ctx_entry) = self.ctx_slot.get_mut(prev_idx) {
+                *ctx_entry = next_slot;
+            }
+            if inserted {
+                self.bigram_count = self.bigram_count.saturating_add(1);
+            }
+            return true;
+        }
+        let Ok(slot_idx) = usize::try_from(slot) else {
+            return false;
+        };
+        let Some(existing_list) = self.followers.get(slot_idx) else {
+            return false;
+        };
+        let pos = existing_list.lower_bound(word_id);
+        let already_present = existing_list.ids.get(pos).copied() == Some(word_id);
+        if !already_present {
+            if self.bigram_count >= limits.max_bigrams {
+                return false;
+            }
+            let growth = existing_list.projected_add_growth();
+            if !self.fits_heap_budget(growth) {
+                return false;
             }
         }
-        if let Some(total_slot) = self.pair_total.get_mut(pair) {
-            *total_slot += weight;
+        if let Some(list) = self.followers.get_mut(slot_idx) {
+            if list.add(word_id, weight) {
+                self.bigram_count = self.bigram_count.saturating_add(1);
+            }
         }
+        true
+    }
+
+    fn add_trigram(
+        &mut self,
+        prev_prev_id: u32,
+        prev_id: u32,
+        word_id: u32,
+        weight: f64,
+        pruned: &mut bool,
+    ) {
+        let limits = self.params.limits;
+        let pair_key = (u64::from(prev_prev_id) << 32) | u64::from(prev_id);
+
+        if let Some(pair_slot) = self.pairs.get(pair_key) {
+            let tri_key = (u64::from(pair_slot) << 32) | u64::from(word_id);
+            if self.tri.get(tri_key).is_some() {
+                let _ = self.tri.update(tri_key, |slot_val| *slot_val += weight);
+                if let Ok(pair) = usize::try_from(pair_slot) {
+                    if let Some(total_slot) = self.pair_total.get_mut(pair) {
+                        *total_slot += weight;
+                    }
+                }
+                return;
+            }
+            let growth = self.tri.projected_insert_growth();
+            if self.tri.len() >= limits.max_trigrams || !self.fits_heap_budget(growth) {
+                if !*pruned && !self.tri.is_empty() {
+                    *pruned = true;
+                    self.prune_trigrams();
+                } else {
+                    return;
+                }
+            }
+        }
+
+        // Re-check after any pruning pass.
+        if let Some(pair_slot) = self.pairs.get(pair_key) {
+            let tri_key = (u64::from(pair_slot) << 32) | u64::from(word_id);
+            let exists = self.tri.get(tri_key).is_some();
+            if !exists
+                && (self.tri.len() >= limits.max_trigrams
+                    || !self.fits_heap_budget(self.tri.projected_insert_growth()))
+            {
+                return;
+            }
+            let (_, fresh_tri) = self.tri.update(tri_key, |slot_val| *slot_val += weight);
+            if let Ok(pair) = usize::try_from(pair_slot) {
+                if fresh_tri {
+                    if let Some(type_slot) = self.pair_types.get_mut(pair) {
+                        *type_slot = type_slot.saturating_add(1);
+                    }
+                }
+                if let Some(total_slot) = self.pair_total.get_mut(pair) {
+                    *total_slot += weight;
+                }
+            }
+            return;
+        }
+
+        let new_pair_growth = self
+            .pairs
+            .projected_insert_growth()
+            .saturating_add(self.tri.projected_insert_growth())
+            .saturating_add(vec_push_growth_bytes(
+                self.pair_total.len(),
+                self.pair_total.capacity(),
+                8,
+            ))
+            .saturating_add(vec_push_growth_bytes(
+                self.pair_types.len(),
+                self.pair_types.capacity(),
+                4,
+            ));
+        if self.pair_total.len() >= limits.max_trigram_pairs
+            || self.tri.len() >= limits.max_trigrams
+            || !self.fits_heap_budget(new_pair_growth)
+        {
+            if !*pruned && !self.tri.is_empty() {
+                *pruned = true;
+                self.prune_trigrams();
+            }
+            let retry_growth = self
+                .pairs
+                .projected_insert_growth()
+                .saturating_add(self.tri.projected_insert_growth())
+                .saturating_add(vec_push_growth_bytes(
+                    self.pair_total.len(),
+                    self.pair_total.capacity(),
+                    8,
+                ))
+                .saturating_add(vec_push_growth_bytes(
+                    self.pair_types.len(),
+                    self.pair_types.capacity(),
+                    4,
+                ));
+            if self.pair_total.len() >= limits.max_trigram_pairs
+                || self.tri.len() >= limits.max_trigrams
+                || !self.fits_heap_budget(retry_growth)
+            {
+                return;
+            }
+        }
+
+        let Ok(next_pair_id) = u32::try_from(self.pair_total.len()) else {
+            return;
+        };
+        let _ = self
+            .pairs
+            .update(pair_key, |slot_val| *slot_val = next_pair_id);
+        self.pair_total.push(weight);
+        self.pair_types.push(1);
+        let tri_key = (u64::from(next_pair_id) << 32) | u64::from(word_id);
+        let _ = self.tri.update(tri_key, |slot_val| *slot_val += weight);
     }
 
     fn add_tail(&mut self, word_id: u32, surface: &str, weight: f64) {
+        let limits = self.params.limits;
         let mut tail = std::mem::take(&mut self.scratch.tail);
         case_tail_into(surface, &mut tail);
         let word = self.vocab.word(word_id);
-        if tail != word
+        if tail.len() <= limits.max_word_bytes
+            && tail != word
             && tail.chars().count() == word.chars().count()
             && tail.to_lowercase() == word
         {
-            let tails = self.tails.entry(word_id).or_default();
-            if let Some(entry) = tails
-                .iter_mut()
-                .find(|(form, _)| form.as_ref() == tail.as_str())
-            {
-                entry.1 += weight;
-            } else {
-                tails.push((tail.as_str().into(), weight));
+            let tail_entry_bytes = tail.len().saturating_add(24);
+            let action = match self.tails.get(&word_id) {
+                Some(forms) => {
+                    if let Some(pos) = forms
+                        .iter()
+                        .position(|(form, _)| form.as_ref() == tail.as_str())
+                    {
+                        TailAction::UpdateExisting(pos)
+                    } else if forms.len() < limits.max_tails_per_word {
+                        let growth = tail_entry_bytes.saturating_add(vec_push_growth_bytes(
+                            forms.len(),
+                            forms.capacity(),
+                            24,
+                        ));
+                        if self.fits_heap_budget(growth) {
+                            TailAction::PushForm
+                        } else {
+                            TailAction::Skip
+                        }
+                    } else if let Some((min_idx, (_, min_weight))) = forms
+                        .iter()
+                        .enumerate()
+                        .min_by(|(_, left), (_, right)| left.1.total_cmp(&right.1))
+                    {
+                        if weight > *min_weight {
+                            TailAction::ReplaceForm(min_idx)
+                        } else {
+                            TailAction::Skip
+                        }
+                    } else {
+                        TailAction::Skip
+                    }
+                }
+                None => {
+                    if self.tails.len() < limits.max_tail_words
+                        && self.fits_heap_budget(tail_entry_bytes.saturating_add(72))
+                    {
+                        TailAction::InsertWord
+                    } else {
+                        TailAction::Skip
+                    }
+                }
+            };
+            match action {
+                TailAction::UpdateExisting(pos) => {
+                    if let Some(entry) = self
+                        .tails
+                        .get_mut(&word_id)
+                        .and_then(|vec| vec.get_mut(pos))
+                    {
+                        entry.1 += weight;
+                    }
+                }
+                TailAction::PushForm => {
+                    if let Some(forms) = self.tails.get_mut(&word_id) {
+                        forms.push((tail.as_str().into(), weight));
+                    }
+                }
+                TailAction::ReplaceForm(min_idx) => {
+                    if let Some(slot) = self
+                        .tails
+                        .get_mut(&word_id)
+                        .and_then(|vec| vec.get_mut(min_idx))
+                    {
+                        *slot = (tail.as_str().into(), weight);
+                    }
+                }
+                TailAction::InsertWord => {
+                    self.tails
+                        .insert(word_id, vec![(tail.as_str().into(), weight)]);
+                }
+                TailAction::Skip => {}
             }
         }
         self.scratch.tail = tail;
     }
 }
 
-fn permute_vec<T: Copy>(values: &[T], remap: &[u32], new_len: usize, fill: T) -> Vec<T> {
-    let mut next = vec![fill; new_len];
-    for (old_idx, &value) in values.iter().enumerate() {
-        if let Some(new_idx) = remap
-            .get(old_idx)
-            .and_then(|&mapped| usize::try_from(mapped).ok())
-        {
-            if let Some(slot) = next.get_mut(new_idx) {
-                *slot = value;
-            }
-        }
-    }
-    next
+enum TailAction {
+    UpdateExisting(usize),
+    PushForm,
+    ReplaceForm(usize),
+    InsertWord,
+    Skip,
 }

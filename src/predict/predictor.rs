@@ -34,12 +34,12 @@ impl std::fmt::Debug for NgramPredictor {
 }
 
 impl NgramPredictor {
-    /// Construct a fresh instance-scoped [`NgramPredictor`].
+    /// Construct a fresh instance-scoped [`NgramPredictor`] validated fail-closed (`CS-37`).
     pub fn new(params: NgramParams, web_prior: Arc<WebPrior>) -> Result<Self, DevToolsError> {
-        params.validate()?;
+        let model = NgramModel::try_new(params, web_prior)?;
         Ok(Self {
             engine_name: "ngram".to_owned(),
-            model: NgramModel::new(params, web_prior),
+            model,
             query: QueryState::default(),
             show_threshold_override: None,
         })
@@ -61,6 +61,26 @@ impl NgramPredictor {
         self.model.vocab.len()
     }
 
+    /// Number of learned vocabulary words beyond the shared web prior and `BOS`.
+    pub fn learned_vocab_len(&self) -> usize {
+        self.model.learned_vocab_len()
+    }
+
+    /// Total number of stored bigram follower entries.
+    pub const fn bigram_count(&self) -> usize {
+        self.model.bigram_count()
+    }
+
+    /// Total number of stored trigram entries.
+    pub const fn trigram_count(&self) -> usize {
+        self.model.trigram_count()
+    }
+
+    /// Estimated heap bytes held by the learned model alone (excluding query scratch and web prior).
+    pub fn model_heap_bytes(&self) -> usize {
+        self.model.heap_bytes()
+    }
+
     /// Estimated heap bytes held by the learned model, query scratch, and attached web prior.
     pub fn heap_bytes(&self) -> usize {
         self.model
@@ -69,10 +89,26 @@ impl NgramPredictor {
             .saturating_add(self.model.web.heap_bytes())
     }
 
+    /// Learn from `prompt`, failing closed with [`DevToolsError::BudgetExceeded`] if prompt byte
+    /// or word limits are exceeded before allocation (`CS-37`).
+    pub fn try_observe(&mut self, prompt: &str) -> Result<(), DevToolsError> {
+        self.model.try_learn(prompt)
+    }
+
     /// Encode this predictor's learned state into a bounded, gzip-compressed, SHA-256-verified snapshot.
     pub fn encode_snapshot(&mut self) -> Result<Vec<u8>, DevToolsError> {
         self.model.prune_trigrams();
         snapshot::encode(&self.model)
+    }
+
+    /// Encode this predictor's learned state enforcing explicit uncompressed and compressed byte caps.
+    pub fn encode_snapshot_with_limits(
+        &mut self,
+        max_decompressed_bytes: usize,
+        max_compressed_bytes: usize,
+    ) -> Result<Vec<u8>, DevToolsError> {
+        self.model.prune_trigrams();
+        snapshot::encode_with_limits(&self.model, max_decompressed_bytes, max_compressed_bytes)
     }
 
     /// Restore an [`NgramPredictor`] from snapshot bytes created by [`Self::encode_snapshot`].

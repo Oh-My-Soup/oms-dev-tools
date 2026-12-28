@@ -97,6 +97,17 @@ impl<V: Copy + Default> IdTable<V> {
             .saturating_add(self.values.capacity().saturating_mul(size_of::<V>()))
     }
 
+    /// Additional heap bytes required if inserting one unseen key triggers table growth.
+    pub const fn projected_insert_growth(&self) -> usize {
+        if self.len.saturating_add(1).saturating_mul(4) > self.keys.len().saturating_mul(3) {
+            self.keys
+                .len()
+                .saturating_mul(8usize.saturating_add(size_of::<V>()))
+        } else {
+            0
+        }
+    }
+
     fn slot(&self, key: u64) -> usize {
         let mask = self.keys.len().saturating_sub(1);
         let hashed = key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> self.shift;
@@ -517,5 +528,14 @@ impl Followers {
             .capacity()
             .saturating_mul(4)
             .saturating_add(self.counts.capacity().saturating_mul(8))
+    }
+
+    /// Additional heap bytes required to insert one new follower entry.
+    pub fn projected_add_growth(&self) -> usize {
+        if self.ids.len() == self.ids.capacity() {
+            self.ids.capacity().max(4).saturating_mul(12)
+        } else {
+            0
+        }
     }
 }

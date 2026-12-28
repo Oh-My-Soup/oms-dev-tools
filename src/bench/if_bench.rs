@@ -14,7 +14,8 @@ use crate::{
     bench::{
         execution::{build_request_plan, canonical_text_message, execute_provider_turn},
         metrics::{
-            BenchBudget, BenchMetrics, RequestBudgetTracker, TurnTelemetry, aggregate_bench_metrics,
+            BenchBudget, BenchMetrics, InstantMonotonicClock, MonotonicClock, RequestBudgetTracker,
+            TurnTelemetry, aggregate_bench_metrics,
         },
     },
     error::DevToolsError,
@@ -581,6 +582,7 @@ pub struct IfBenchReport {
 pub struct IfBenchRunner {
     provider: Arc<dyn Provider>,
     clock: Arc<dyn Clock>,
+    monotonic_clock: Arc<dyn MonotonicClock>,
 }
 
 impl std::fmt::Debug for IfBenchRunner {
@@ -593,17 +595,42 @@ impl std::fmt::Debug for IfBenchRunner {
 }
 
 impl IfBenchRunner {
-    /// Construct a runner backed by [`SystemClock`].
+    /// Construct a runner backed by [`SystemClock`] and [`InstantMonotonicClock`].
     pub fn new(provider: Arc<dyn Provider>) -> Self {
         Self {
             provider,
             clock: Arc::new(SystemClock),
+            monotonic_clock: Arc::new(InstantMonotonicClock::new()),
         }
     }
 
-    /// Construct a runner with an injected [`Clock`] (`CS-51`, `CS-52`).
+    /// Construct a runner with an injected wall [`Clock`] and default [`InstantMonotonicClock`]
+    /// (`CS-51`, `CS-52`).
     pub fn with_clock(provider: Arc<dyn Provider>, clock: Arc<dyn Clock>) -> Self {
-        Self { provider, clock }
+        Self {
+            provider,
+            clock,
+            monotonic_clock: Arc::new(InstantMonotonicClock::new()),
+        }
+    }
+
+    /// Construct a runner with injected wall [`Clock`] and [`MonotonicClock`] (`CS-51`, `CS-52`).
+    pub fn with_clocks(
+        provider: Arc<dyn Provider>,
+        clock: Arc<dyn Clock>,
+        monotonic_clock: Arc<dyn MonotonicClock>,
+    ) -> Self {
+        Self {
+            provider,
+            clock,
+            monotonic_clock,
+        }
+    }
+
+    /// Replace the [`MonotonicClock`] used for latency and throughput elapsed timing.
+    pub fn with_monotonic_clock(mut self, monotonic_clock: Arc<dyn MonotonicClock>) -> Self {
+        self.monotonic_clock = monotonic_clock;
+        self
     }
 
     /// Run sequential turns up to `config.max_turns`, stopping on the first broken contract.
@@ -662,8 +689,14 @@ impl IfBenchRunner {
                 messages.clone(),
             )?;
 
-            match execute_provider_turn(&self.provider, &self.clock, &config.budget, &tracker, plan)
-                .await
+            match execute_provider_turn(
+                &self.provider,
+                &self.monotonic_clock,
+                &config.budget,
+                &tracker,
+                plan,
+            )
+            .await
             {
                 Ok(executed) => {
                     let trimmed = executed.text.trim().to_owned();

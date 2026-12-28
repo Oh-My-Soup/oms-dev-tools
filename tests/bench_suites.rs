@@ -3,19 +3,21 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ContentBlock, MessageRole, ProjectionConstraints, ProviderEvent, ProviderFinishReason,
-    ProviderRequestPlan, ProviderTurnResult, TokenUsage,
+    ContentBlock, ExecutionOwner, LogicalCallId, MessageRole, ProjectionConstraints, ProviderEvent,
+    ProviderFinishReason, ProviderRequestEnvelope, ProviderRequestPlan, ProviderTurnResult,
+    SamplingParams, TokenUsage, ToolCallSpec,
 };
 use oms_dev_tools::{
-    BenchBudget, DevToolsError, IfBenchConfig, IfBenchRunner, SizeBenchConfig, SizeBenchRunner,
-    ThroughputBenchConfig, ThroughputBenchRunner, WmBenchConfig, WmBenchRunner,
+    BenchBudget, DevToolsError, IfBenchConfig, IfBenchRunner, ManualMonotonicClock, MonotonicClock,
+    SizeBenchConfig, SizeBenchRunner, ThroughputBenchConfig, ThroughputBenchRunner, WmBenchConfig,
+    WmBenchRunner,
     bench::{
         CatPlacement, CorpusProfile, IfAction, IfBenchFailureKind, RetrievalMode, SearchStage,
         ThroughputProfile, WmBenchResult, WmBenchScore, apply_actions, assess_response,
@@ -25,8 +27,8 @@ use oms_dev_tools::{
         score_verbatim_probe, score_wm_bench_reply, summarize_size_bench,
     },
 };
-use oms_sdk::{FixedClock, Provider, SdkError};
-use tokio::sync::mpsc;
+use oms_sdk::{Clock, FixedClock, Provider, SdkError};
+use tokio::sync::{Notify, mpsc};
 
 type ReplyBuilder = dyn Fn(&ProviderRequestPlan) -> MockReply + Send + Sync;
 
@@ -65,6 +67,8 @@ struct MockProvider {
     clock: Arc<FixedClock>,
     in_flight: AtomicUsize,
     peak_in_flight: AtomicUsize,
+    dispatched_calls: AtomicUsize,
+    last_max_output_tokens: AtomicU32,
     builder: Box<ReplyBuilder>,
 }
 
@@ -79,12 +83,22 @@ impl MockProvider {
             clock,
             in_flight: AtomicUsize::new(0),
             peak_in_flight: AtomicUsize::new(0),
+            dispatched_calls: AtomicUsize::new(0),
+            last_max_output_tokens: AtomicU32::new(0),
             builder: Box::new(builder),
         }
     }
 
     fn peak_concurrency(&self) -> usize {
         self.peak_in_flight.load(Ordering::Acquire)
+    }
+
+    fn dispatched(&self) -> usize {
+        self.dispatched_calls.load(Ordering::Acquire)
+    }
+
+    fn last_max_output_tokens(&self) -> u32 {
+        self.last_max_output_tokens.load(Ordering::Acquire)
     }
 }
 
@@ -101,11 +115,29 @@ impl Provider for MockProvider {
         Ok(ProjectionConstraints::default())
     }
 
+    async fn stream_turn_with_options(
+        &self,
+        envelope: ProviderRequestEnvelope,
+        event_tx: mpsc::Sender<ProviderEvent>,
+    ) -> Result<ProviderTurnResult, SdkError> {
+        envelope.validate()?;
+        let max_tokens = envelope
+            .options
+            .sampling
+            .as_ref()
+            .and_then(SamplingParams::max_output_tokens)
+            .unwrap_or(0);
+        self.last_max_output_tokens
+            .store(max_tokens, Ordering::Release);
+        self.stream_turn(envelope.plan, event_tx).await
+    }
+
     async fn stream_turn(
         &self,
         plan: ProviderRequestPlan,
         event_tx: mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, SdkError> {
+        self.dispatched_calls.fetch_add(1, Ordering::AcqRel);
         let active = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
         let _ = self.peak_in_flight.fetch_max(active, Ordering::AcqRel);
 
@@ -122,6 +154,7 @@ impl Provider for MockProvider {
                     })
                     .await,
             );
+            tokio::task::yield_now().await;
         }
         self.clock.advance_ms(reply.decode_advance_ms);
 
@@ -561,7 +594,7 @@ async fn bench_runner_enforces_per_request_timeout_deadline() {
 struct ChannelDropObserverProvider {
     id: String,
     clock: Arc<FixedClock>,
-    observed_closed: Arc<std::sync::atomic::AtomicBool>,
+    observed_closed: Arc<AtomicBool>,
 }
 
 #[async_trait]
@@ -575,6 +608,15 @@ impl Provider for ChannelDropObserverProvider {
         _plan: &ProviderRequestPlan,
     ) -> Result<ProjectionConstraints, SdkError> {
         Ok(ProjectionConstraints::default())
+    }
+
+    async fn stream_turn_with_options(
+        &self,
+        envelope: ProviderRequestEnvelope,
+        event_tx: mpsc::Sender<ProviderEvent>,
+    ) -> Result<ProviderTurnResult, SdkError> {
+        envelope.validate()?;
+        self.stream_turn(envelope.plan, event_tx).await
     }
 
     async fn stream_turn(
@@ -606,7 +648,7 @@ impl Provider for ChannelDropObserverProvider {
 #[tokio::test]
 async fn bench_budget_bounds_custom_prompt_stream_output_and_aborts_drain_on_timeout() {
     let clock = Arc::new(FixedClock::new(1_700_000_000_000));
-    let clock_dyn: Arc<dyn oms_sdk::Clock> = Arc::<FixedClock>::clone(&clock);
+    let clock_dyn: Arc<dyn Clock> = Arc::<FixedClock>::clone(&clock);
 
     // 1. Oversized custom_prompt fails config validation fail-closed.
     let provider_ok = Arc::new(MockProvider::new("mock-ok", Arc::clone(&clock), |_| {
@@ -671,7 +713,7 @@ async fn bench_budget_bounds_custom_prompt_stream_output_and_aborts_drain_on_tim
     );
 
     // 4. Timeout immediately aborts drain_task so event_tx closes promptly.
-    let closed_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let closed_flag = Arc::new(AtomicBool::new(false));
     let observer_provider = Arc::new(ChannelDropObserverProvider {
         id: "mock-channel-observer".to_owned(),
         clock: Arc::clone(&clock),
@@ -692,4 +734,529 @@ async fn bench_budget_bounds_custom_prompt_stream_output_and_aborts_drain_on_tim
         closed_flag.load(Ordering::Acquire),
         "drain_task should be aborted on timeout, closing event_tx"
     );
+}
+
+struct UnsupportedOptionsProvider {
+    dispatched: AtomicUsize,
+}
+
+#[async_trait]
+impl Provider for UnsupportedOptionsProvider {
+    fn provider_id(&self) -> &'static str {
+        "unsupported-sampling-provider"
+    }
+
+    async fn projection_constraints(
+        &self,
+        _plan: &ProviderRequestPlan,
+    ) -> Result<ProjectionConstraints, SdkError> {
+        Ok(ProjectionConstraints::default())
+    }
+
+    async fn stream_turn(
+        &self,
+        _plan: ProviderRequestPlan,
+        _event_tx: mpsc::Sender<ProviderEvent>,
+    ) -> Result<ProviderTurnResult, SdkError> {
+        self.dispatched.fetch_add(1, Ordering::AcqRel);
+        Ok(ProviderTurnResult {
+            response_id: None,
+            assistant_content: vec![ContentBlock::Text {
+                text: "should never run".to_owned(),
+            }],
+            tool_calls: Vec::new(),
+            finish_reason: ProviderFinishReason::Stop,
+            usage: TokenUsage::default(),
+            replay_attachments: Vec::new(),
+            continuation: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn bench_execution_enforces_encoded_prefill_and_max_output_tokens_before_dispatch() {
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(1_700_000_000_000));
+
+    // 1. Provider that does not implement stream_turn_with_options fails before dispatch.
+    let unsupported = Arc::new(UnsupportedOptionsProvider {
+        dispatched: AtomicUsize::new(0),
+    });
+    let runner = ThroughputBenchRunner::with_clock(unsupported.clone(), Arc::clone(&clock));
+    let mut cfg = ThroughputBenchConfig::new("mock-model", ThroughputProfile::Chat);
+    cfg.runs = 2;
+    cfg.budget.max_output_tokens = 32;
+    let report = runner.run(&cfg).await.expect("report records failures");
+    assert_eq!(report.metrics.failed_requests, 2);
+    assert_eq!(unsupported.dispatched.load(Ordering::Acquire), 0);
+    assert!(
+        report.runs[0]
+            .error
+            .as_deref()
+            .is_some_and(|err| err.contains("sampling.max_output_tokens"))
+    );
+
+    // 2. Provider supporting stream_turn_with_options receives exact SamplingParams::max_output_tokens,
+    //    and encoded prefill over budget.max_prefill_bytes fails before dispatch across suites.
+    let fixed_clock = Arc::new(FixedClock::new(1_700_000_000_000));
+    let provider = Arc::new(MockProvider::new(
+        "mock-options",
+        Arc::clone(&fixed_clock),
+        |_| MockReply::simple("ok", 4),
+    ));
+
+    let tp_runner = ThroughputBenchRunner::with_clock(provider.clone(), Arc::clone(&clock));
+    let mut ok_cfg = ThroughputBenchConfig::new("mock-model", ThroughputProfile::Chat);
+    ok_cfg.runs = 1;
+    ok_cfg.budget.max_output_tokens = 19;
+    let ok_report = tp_runner.run(&ok_cfg).await.expect("ok run");
+    assert_eq!(ok_report.metrics.succeeded_requests, 1);
+    assert_eq!(provider.last_max_output_tokens(), 19);
+    assert_eq!(provider.dispatched(), 1);
+
+    // Oversized encoded prefill on wm-bench fails before dispatch (0 additional provider calls).
+    let wm_runner = WmBenchRunner::with_clock(provider.clone(), Arc::clone(&clock));
+    let mut wm_cfg = WmBenchConfig::new("mock-model");
+    wm_cfg.start = 64;
+    wm_cfg.max = 64;
+    wm_cfg.budget.max_prefill_bytes = 512;
+    let wm_report = wm_runner.run(&wm_cfg).await.expect("wm report");
+    assert_eq!(wm_report.metrics.failed_requests, 1);
+    assert_eq!(provider.dispatched(), 1);
+    assert!(matches!(
+        &wm_report.attempts[0].result,
+        WmBenchResult::ProviderError { error } if error.contains("bench_prefill_bytes")
+    ));
+
+    // Oversized encoded prefill on if-bench (system prompt > 512 bytes) fails before dispatch.
+    let if_runner = IfBenchRunner::with_clock(provider.clone(), Arc::clone(&clock));
+    let mut if_cfg = IfBenchConfig::new("mock-model");
+    if_cfg.max_turns = 2;
+    if_cfg.budget.max_prefill_bytes = 512;
+    let if_report = if_runner.run(&if_cfg).await.expect("if report");
+    assert_eq!(if_report.metrics.failed_requests, 1);
+    assert_eq!(provider.dispatched(), 1);
+    assert!(if_report.turns[0].response.contains("bench_prefill_bytes"));
+}
+
+#[derive(Clone, Copy)]
+enum AdversarialStreamKind {
+    OversizedReasoningStream,
+    OversizedToolCallStream,
+    MidStreamUsageOverrun,
+    PostCompletionOversizedReasoningBlock,
+}
+
+struct AdversarialStreamProvider {
+    kind: AdversarialStreamKind,
+    chunks_sent: Arc<AtomicUsize>,
+    dropped_before_finish: Arc<AtomicBool>,
+}
+
+struct DropFlagGuard {
+    flag: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl Drop for DropFlagGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(true, Ordering::Release);
+        }
+    }
+}
+
+#[async_trait]
+impl Provider for AdversarialStreamProvider {
+    fn provider_id(&self) -> &'static str {
+        "adversarial-stream-provider"
+    }
+
+    async fn projection_constraints(
+        &self,
+        _plan: &ProviderRequestPlan,
+    ) -> Result<ProjectionConstraints, SdkError> {
+        Ok(ProjectionConstraints::default())
+    }
+
+    async fn stream_turn_with_options(
+        &self,
+        envelope: ProviderRequestEnvelope,
+        event_tx: mpsc::Sender<ProviderEvent>,
+    ) -> Result<ProviderTurnResult, SdkError> {
+        envelope.validate()?;
+        self.stream_turn(envelope.plan, event_tx).await
+    }
+
+    async fn stream_turn(
+        &self,
+        _plan: ProviderRequestPlan,
+        event_tx: mpsc::Sender<ProviderEvent>,
+    ) -> Result<ProviderTurnResult, SdkError> {
+        let mut guard = DropFlagGuard {
+            flag: Arc::clone(&self.dropped_before_finish),
+            armed: true,
+        };
+        match self.kind {
+            AdversarialStreamKind::OversizedReasoningStream => {
+                for _ in 0..20 {
+                    self.chunks_sent.fetch_add(1, Ordering::AcqRel);
+                    drop(
+                        event_tx
+                            .send(ProviderEvent::ReasoningDelta {
+                                delta: "r".repeat(128),
+                            })
+                            .await,
+                    );
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+            AdversarialStreamKind::OversizedToolCallStream => {
+                self.chunks_sent.fetch_add(1, Ordering::AcqRel);
+                drop(
+                    event_tx
+                        .send(ProviderEvent::ToolCallProposed(ToolCallSpec {
+                            logical_call_id: LogicalCallId::new(1),
+                            provider_call_id: None,
+                            provider_item_id: None,
+                            execution_owner: ExecutionOwner::Host,
+                            tool_name: "bash".to_owned(),
+                            arguments_json: serde_json::json!({ "payload": "t".repeat(256) }),
+                        }))
+                        .await,
+                );
+                std::future::pending::<()>().await;
+            }
+            AdversarialStreamKind::MidStreamUsageOverrun => {
+                self.chunks_sent.fetch_add(1, Ordering::AcqRel);
+                drop(
+                    event_tx
+                        .send(ProviderEvent::UsageUpdate(TokenUsage {
+                            input_tokens: 10,
+                            output_tokens: 500,
+                            cached_input_tokens: 0,
+                            reasoning_tokens: 0,
+                        }))
+                        .await,
+                );
+                std::future::pending::<()>().await;
+            }
+            AdversarialStreamKind::PostCompletionOversizedReasoningBlock => {
+                guard.armed = false;
+                return Ok(ProviderTurnResult {
+                    response_id: Some("resp-big-reasoning".to_owned()),
+                    assistant_content: vec![
+                        ContentBlock::Reasoning {
+                            text: "x".repeat(512),
+                            signature: None,
+                        },
+                        ContentBlock::Text {
+                            text: "ok".to_owned(),
+                        },
+                    ],
+                    tool_calls: Vec::new(),
+                    finish_reason: ProviderFinishReason::Stop,
+                    usage: TokenUsage {
+                        input_tokens: 10,
+                        output_tokens: 4,
+                        cached_input_tokens: 0,
+                        reasoning_tokens: 4,
+                    },
+                    replay_attachments: Vec::new(),
+                    continuation: None,
+                });
+            }
+        }
+        guard.armed = false;
+        Ok(ProviderTurnResult {
+            response_id: None,
+            assistant_content: Vec::new(),
+            tool_calls: Vec::new(),
+            finish_reason: ProviderFinishReason::Stop,
+            usage: TokenUsage::default(),
+            replay_attachments: Vec::new(),
+            continuation: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn bench_execution_aborts_in_flight_stream_on_oversized_reasoning_tool_or_usage() {
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(1_700_000_000_000));
+    let mut cfg = ThroughputBenchConfig::new("mock-model", ThroughputProfile::Chat);
+    cfg.runs = 1;
+    cfg.budget.max_output_tokens = 8; // 8 * 8 = 64 bytes max output
+    cfg.budget.request_timeout_ms = 5_000;
+
+    for (kind, expected_resource, expect_early_drop) in [
+        (
+            AdversarialStreamKind::OversizedReasoningStream,
+            "bench_output_bytes",
+            true,
+        ),
+        (
+            AdversarialStreamKind::OversizedToolCallStream,
+            "bench_output_bytes",
+            true,
+        ),
+        (
+            AdversarialStreamKind::MidStreamUsageOverrun,
+            "bench_output_tokens",
+            true,
+        ),
+        (
+            AdversarialStreamKind::PostCompletionOversizedReasoningBlock,
+            "bench_output_bytes",
+            false,
+        ),
+    ] {
+        let chunks_sent = Arc::new(AtomicUsize::new(0));
+        let dropped_early = Arc::new(AtomicBool::new(false));
+        let provider = Arc::new(AdversarialStreamProvider {
+            kind,
+            chunks_sent: Arc::clone(&chunks_sent),
+            dropped_before_finish: Arc::clone(&dropped_early),
+        });
+        let runner = ThroughputBenchRunner::with_clock(provider, Arc::clone(&clock));
+        let report = runner.run(&cfg).await.expect("report returned");
+        assert_eq!(report.metrics.failed_requests, 1);
+        assert!(
+            report.runs[0]
+                .error
+                .as_deref()
+                .is_some_and(|err| err.contains(expected_resource)),
+            "expected `{expected_resource}` in {:?}",
+            report.runs[0].error
+        );
+        if expect_early_drop {
+            assert_eq!(chunks_sent.load(Ordering::Acquire), 1);
+            assert!(dropped_early.load(Ordering::Acquire));
+        }
+    }
+}
+
+struct BlockingCancellationProvider {
+    in_flight: Arc<AtomicUsize>,
+    dispatched: Arc<AtomicUsize>,
+    cancelled: Arc<AtomicUsize>,
+    target_in_flight: usize,
+    reached_target: Arc<Notify>,
+}
+
+struct InFlightCancelGuard {
+    in_flight: Arc<AtomicUsize>,
+    cancelled: Arc<AtomicUsize>,
+}
+
+impl Drop for InFlightCancelGuard {
+    fn drop(&mut self) {
+        self.in_flight.fetch_sub(1, Ordering::AcqRel);
+        self.cancelled.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+#[async_trait]
+impl Provider for BlockingCancellationProvider {
+    fn provider_id(&self) -> &'static str {
+        "blocking-cancel-provider"
+    }
+
+    async fn projection_constraints(
+        &self,
+        _plan: &ProviderRequestPlan,
+    ) -> Result<ProjectionConstraints, SdkError> {
+        Ok(ProjectionConstraints::default())
+    }
+
+    async fn stream_turn_with_options(
+        &self,
+        envelope: ProviderRequestEnvelope,
+        event_tx: mpsc::Sender<ProviderEvent>,
+    ) -> Result<ProviderTurnResult, SdkError> {
+        envelope.validate()?;
+        self.stream_turn(envelope.plan, event_tx).await
+    }
+
+    async fn stream_turn(
+        &self,
+        _plan: ProviderRequestPlan,
+        _event_tx: mpsc::Sender<ProviderEvent>,
+    ) -> Result<ProviderTurnResult, SdkError> {
+        self.dispatched.fetch_add(1, Ordering::AcqRel);
+        let active = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+        let _guard = InFlightCancelGuard {
+            in_flight: Arc::clone(&self.in_flight),
+            cancelled: Arc::clone(&self.cancelled),
+        };
+        if active >= self.target_in_flight {
+            self.reached_target.notify_waiters();
+        }
+        std::future::pending::<Result<ProviderTurnResult, SdkError>>().await
+    }
+}
+
+#[tokio::test]
+async fn dropped_benchmark_run_synchronously_aborts_active_requests_and_never_starts_queued_work() {
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(1_700_000_000_000));
+
+    // 1. ThroughputBenchRunner dropped mid-flight.
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let dispatched = Arc::new(AtomicUsize::new(0));
+    let cancelled = Arc::new(AtomicUsize::new(0));
+    let reached = Arc::new(Notify::new());
+    let provider = Arc::new(BlockingCancellationProvider {
+        in_flight: Arc::clone(&in_flight),
+        dispatched: Arc::clone(&dispatched),
+        cancelled: Arc::clone(&cancelled),
+        target_in_flight: 2,
+        reached_target: Arc::clone(&reached),
+    });
+
+    let runner = ThroughputBenchRunner::with_clock(provider, Arc::clone(&clock));
+    let mut cfg = ThroughputBenchConfig::new("mock-model", ThroughputProfile::Chat);
+    cfg.runs = 8;
+    cfg.budget.max_concurrency = 2;
+    cfg.budget.max_requests = 8;
+
+    {
+        let mut run_fut = std::pin::pin!(runner.run(&cfg));
+        tokio::select! {
+            _ = &mut run_fut => panic!("blocking provider should never complete"),
+            () = reached.notified() => {}
+        }
+        // `run_fut` drops at the end of this block.
+    }
+
+    assert_eq!(in_flight.load(Ordering::Acquire), 0);
+    assert_eq!(cancelled.load(Ordering::Acquire), 2);
+    assert_eq!(dispatched.load(Ordering::Acquire), 2);
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(in_flight.load(Ordering::Acquire), 0);
+    assert_eq!(dispatched.load(Ordering::Acquire), 2);
+
+    // 2. SizeBenchRunner dropped mid-flight.
+    let size_in_flight = Arc::new(AtomicUsize::new(0));
+    let size_dispatched = Arc::new(AtomicUsize::new(0));
+    let size_cancelled = Arc::new(AtomicUsize::new(0));
+    let size_reached = Arc::new(Notify::new());
+    let size_provider = Arc::new(BlockingCancellationProvider {
+        in_flight: Arc::clone(&size_in_flight),
+        dispatched: Arc::clone(&size_dispatched),
+        cancelled: Arc::clone(&size_cancelled),
+        target_in_flight: 2,
+        reached_target: Arc::clone(&size_reached),
+    });
+
+    let size_runner = SizeBenchRunner::with_clock(size_provider, clock);
+    let mut size_cfg = SizeBenchConfig::new("mock-model");
+    size_cfg.probes_per_family = 4; // 8 total jobs
+    size_cfg.budget.max_concurrency = 2;
+    size_cfg.budget.max_requests = 8;
+
+    {
+        let mut run_fut = std::pin::pin!(size_runner.run(&size_cfg));
+        tokio::select! {
+            _ = &mut run_fut => panic!("blocking provider should never complete"),
+            () = size_reached.notified() => {}
+        }
+    }
+
+    assert_eq!(size_in_flight.load(Ordering::Acquire), 0);
+    assert_eq!(size_cancelled.load(Ordering::Acquire), 2);
+    assert_eq!(size_dispatched.load(Ordering::Acquire), 2);
+}
+
+struct WallClockJumpingProvider {
+    wall_clock: Arc<FixedClock>,
+    mono_clock: Arc<ManualMonotonicClock>,
+}
+
+#[async_trait]
+impl Provider for WallClockJumpingProvider {
+    fn provider_id(&self) -> &'static str {
+        "wall-jump-provider"
+    }
+
+    async fn projection_constraints(
+        &self,
+        _plan: &ProviderRequestPlan,
+    ) -> Result<ProjectionConstraints, SdkError> {
+        Ok(ProjectionConstraints::default())
+    }
+
+    async fn stream_turn_with_options(
+        &self,
+        envelope: ProviderRequestEnvelope,
+        event_tx: mpsc::Sender<ProviderEvent>,
+    ) -> Result<ProviderTurnResult, SdkError> {
+        envelope.validate()?;
+        // Jump Unix wall clock BACKWARD by 1 hour during prefill.
+        let now = self.wall_clock.now_unix_ms();
+        self.wall_clock.set_unix_ms(now.saturating_sub(3_600_000));
+        self.mono_clock.advance_ms(25);
+        drop(
+            event_tx
+                .send(ProviderEvent::TextDelta {
+                    delta: "monotonic".to_owned(),
+                })
+                .await,
+        );
+        tokio::task::yield_now().await;
+
+        // Jump Unix wall clock FORWARD by 10 hours during decode.
+        self.wall_clock.set_unix_ms(now.saturating_add(36_000_000));
+        self.mono_clock.advance_ms(75);
+        Ok(ProviderTurnResult {
+            response_id: Some("resp-mono".to_owned()),
+            assistant_content: vec![ContentBlock::Text {
+                text: "monotonic".to_owned(),
+            }],
+            tool_calls: Vec::new(),
+            finish_reason: ProviderFinishReason::Stop,
+            usage: TokenUsage {
+                input_tokens: 100,
+                output_tokens: 50,
+                cached_input_tokens: 0,
+                reasoning_tokens: 0,
+            },
+            replay_attachments: Vec::new(),
+            continuation: None,
+        })
+    }
+
+    async fn stream_turn(
+        &self,
+        _plan: ProviderRequestPlan,
+        _event_tx: mpsc::Sender<ProviderEvent>,
+    ) -> Result<ProviderTurnResult, SdkError> {
+        Err(SdkError::InvalidArgument(
+            "expected stream_turn_with_options".to_owned(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn bench_throughput_uses_injectable_monotonic_clock_immune_to_unix_wall_jumps() {
+    let wall_clock = Arc::new(FixedClock::new(1_700_000_000_000));
+    let mono_clock = Arc::new(ManualMonotonicClock::new());
+    let mono_dyn: Arc<dyn MonotonicClock> = Arc::<ManualMonotonicClock>::clone(&mono_clock);
+    let provider = Arc::new(WallClockJumpingProvider {
+        wall_clock: Arc::clone(&wall_clock),
+        mono_clock: Arc::clone(&mono_clock),
+    });
+
+    let runner = ThroughputBenchRunner::with_clocks(provider, wall_clock, mono_dyn);
+    let mut cfg = ThroughputBenchConfig::new("mock-model", ThroughputProfile::Chat);
+    cfg.runs = 1;
+    cfg.budget.max_concurrency = 1;
+
+    let report = runner.run(&cfg).await.expect("throughput run succeeds");
+    assert_eq!(report.metrics.succeeded_requests, 1);
+    assert_eq!(report.wall_ms, 100);
+    assert!((report.metrics.ttft_ms - 25.0).abs() < 1e-6);
+    assert!((report.metrics.duration_ms - 100.0).abs() < 1e-6);
+    assert!((report.metrics.tps - 500.0).abs() < 1e-6);
+    assert!((report.metrics.prefill_tps - 4_000.0).abs() < 1e-6);
+    assert!((report.metrics.generation_tps - (50_000.0 / 75.0)).abs() < 1e-6);
+    assert!((report.aggregate_tps - 500.0).abs() < 1e-6);
 }

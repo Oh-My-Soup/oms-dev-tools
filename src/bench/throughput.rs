@@ -16,7 +16,8 @@ use crate::{
             run_bounded_concurrent,
         },
         metrics::{
-            BenchBudget, BenchMetrics, RequestBudgetTracker, TurnTelemetry, aggregate_bench_metrics,
+            BenchBudget, BenchMetrics, InstantMonotonicClock, MonotonicClock, RequestBudgetTracker,
+            TurnTelemetry, aggregate_bench_metrics,
         },
     },
     error::DevToolsError,
@@ -195,6 +196,7 @@ pub struct ThroughputBenchReport {
 pub struct ThroughputBenchRunner {
     provider: Arc<dyn Provider>,
     clock: Arc<dyn Clock>,
+    monotonic_clock: Arc<dyn MonotonicClock>,
 }
 
 impl std::fmt::Debug for ThroughputBenchRunner {
@@ -207,17 +209,42 @@ impl std::fmt::Debug for ThroughputBenchRunner {
 }
 
 impl ThroughputBenchRunner {
-    /// Construct a runner backed by [`SystemClock`].
+    /// Construct a runner backed by [`SystemClock`] and [`InstantMonotonicClock`].
     pub fn new(provider: Arc<dyn Provider>) -> Self {
         Self {
             provider,
             clock: Arc::new(SystemClock),
+            monotonic_clock: Arc::new(InstantMonotonicClock::new()),
         }
     }
 
-    /// Construct a runner with an injected [`Clock`] (`CS-51`, `CS-52`).
+    /// Construct a runner with an injected wall [`Clock`] and default [`InstantMonotonicClock`]
+    /// (`CS-51`, `CS-52`).
     pub fn with_clock(provider: Arc<dyn Provider>, clock: Arc<dyn Clock>) -> Self {
-        Self { provider, clock }
+        Self {
+            provider,
+            clock,
+            monotonic_clock: Arc::new(InstantMonotonicClock::new()),
+        }
+    }
+
+    /// Construct a runner with injected wall [`Clock`] and [`MonotonicClock`] (`CS-51`, `CS-52`).
+    pub fn with_clocks(
+        provider: Arc<dyn Provider>,
+        clock: Arc<dyn Clock>,
+        monotonic_clock: Arc<dyn MonotonicClock>,
+    ) -> Self {
+        Self {
+            provider,
+            clock,
+            monotonic_clock,
+        }
+    }
+
+    /// Replace the [`MonotonicClock`] used for latency and throughput elapsed timing.
+    pub fn with_monotonic_clock(mut self, monotonic_clock: Arc<dyn MonotonicClock>) -> Self {
+        self.monotonic_clock = monotonic_clock;
+        self
     }
 
     /// Execute the throughput benchmark within `config.budget`.
@@ -227,12 +254,13 @@ impl ThroughputBenchRunner {
     ) -> Result<ThroughputBenchReport, DevToolsError> {
         config.validate()?;
         let tracker = Arc::new(RequestBudgetTracker::new(config.budget.max_requests));
-        let wall_start = self.clock.now_unix_ms();
+        let wall_start = self.monotonic_clock.elapsed();
 
         let records =
             run_bounded_concurrent(config.runs, config.budget.max_concurrency, |run_index| {
                 let provider = Arc::clone(&self.provider);
                 let clock = Arc::clone(&self.clock);
+                let monotonic_clock = Arc::clone(&self.monotonic_clock);
                 let tracker = Arc::clone(&tracker);
                 let challenge = config.profile.challenge_for_run(run_index);
                 let prompt = build_challenge_prompt(
@@ -284,7 +312,15 @@ impl ThroughputBenchRunner {
                         }
                     };
 
-                    match execute_provider_turn(&provider, &clock, &budget, &tracker, plan).await {
+                    match execute_provider_turn(
+                        &provider,
+                        &monotonic_clock,
+                        &budget,
+                        &tracker,
+                        plan,
+                    )
+                    .await
+                    {
                         Ok(turn) => {
                             if matches!(
                                 turn.finish_reason,
@@ -329,7 +365,8 @@ impl ThroughputBenchRunner {
             })
             .await;
 
-        let wall_ms = self.clock.now_unix_ms().saturating_sub(wall_start);
+        let wall_elapsed = self.monotonic_clock.elapsed().saturating_sub(wall_start);
+        let wall_ms = u64::try_from(wall_elapsed.as_millis()).unwrap_or(u64::MAX);
         let all_samples: Vec<TurnTelemetry> = records
             .iter()
             .filter(|rec| rec.ok)
@@ -452,21 +489,25 @@ fn build_challenge_prompt(
             format!("Write a detailed, chronological narrative of {topic}.")
         }
         ThroughputChallengeKind::Prefill => {
-            let repeats = prefill_bytes.div_ceil(PREFILL_FILLER_CHUNK.len()).max(1);
+            const TRAILER: &str = "\n\nReply with the single word OK.";
+            let body_budget = prefill_bytes.saturating_sub(TRAILER.len());
+            let repeats = body_budget.div_ceil(PREFILL_FILLER_CHUNK.len()).max(1);
             let mut body = format!("Benchmark run nonce-{seed}-{run_index}.\n\n");
-            body.reserve(prefill_bytes.saturating_add(128));
+            body.reserve(prefill_bytes);
             for _ in 0..repeats {
-                if body.len() >= prefill_bytes {
+                if body.len() >= body_budget {
                     break;
                 }
                 body.push_str(PREFILL_FILLER_CHUNK);
             }
-            let mut cut = body.len().min(prefill_bytes);
+            let mut cut = body.len().min(body_budget);
             while cut > 0 && !body.is_char_boundary(cut) {
                 cut = cut.saturating_sub(1);
             }
             body.truncate(cut);
-            body.push_str("\n\nReply with the single word OK.");
+            if body.len().saturating_add(TRAILER.len()) <= prefill_bytes {
+                body.push_str(TRAILER);
+            }
             body
         }
     }

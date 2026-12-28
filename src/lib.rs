@@ -22,7 +22,8 @@ pub mod predict;
 
 pub use self::{
     bench::{
-        BenchBudget, BenchMetrics, IfBenchConfig, IfBenchReport, IfBenchRunner, SizeBenchConfig,
+        BenchBudget, BenchMetrics, IfBenchConfig, IfBenchReport, IfBenchRunner,
+        InstantMonotonicClock, ManualMonotonicClock, MonotonicClock, SizeBenchConfig,
         SizeBenchReport, SizeBenchRunner, ThroughputBenchConfig, ThroughputBenchReport,
         ThroughputBenchRunner, WmBenchConfig, WmBenchReport, WmBenchRunner,
     },
@@ -31,9 +32,12 @@ pub use self::{
         RenderRepaintProfiler, Sigusr2DebugHandler, SmokeTestRunner, SystemPromptDump,
     },
     error::DevToolsError,
-    gallery::{GalleryCatalog, GalleryFixture, GalleryRenderOptions, render_gallery_snapshots},
+    gallery::{
+        GalleryCatalog, GalleryCatalogLimits, GalleryFixture, GalleryRenderOptions,
+        render_gallery_snapshots,
+    },
     predict::{
-        NgramParams, NgramPredictor, PredictCompareHarness, PredictQuery, PredictSuggestion,
-        ProseBlender, WebPrior, WordPredictor,
+        NgramModelLimits, NgramParams, NgramPredictor, PredictCompareHarness, PredictQuery,
+        PredictSuggestion, ProseBlender, WebPrior, WordPredictor,
     },
 };

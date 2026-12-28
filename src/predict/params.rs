@@ -6,7 +6,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     error::DevToolsError,
-    predict::{structures::FastMap, vocab::Vocab},
+    predict::{
+        limits::{MAX_CACHE_WINDOW, MAX_SESSION_PROMPTS, NgramModelLimits},
+        structures::FastMap,
+        vocab::Vocab,
+    },
 };
 
 /// Tuning parameters of the interpolated word trigram predictor.
@@ -33,6 +37,8 @@ pub struct NgramParams {
     pub session_weight: f64,
     pub session_prompts: usize,
     pub show_threshold: f64,
+    #[serde(default)]
+    pub limits: NgramModelLimits,
 }
 
 impl Default for NgramParams {
@@ -59,12 +65,13 @@ impl Default for NgramParams {
             session_weight: 0.02,
             session_prompts: 20,
             show_threshold: 0.15,
+            limits: NgramModelLimits::default(),
         }
     }
 }
 
 impl NgramParams {
-    /// Validate parameter bounds fail-closed (`CS-34`).
+    /// Validate parameter and model resource bounds fail-closed (`CS-34`, `CS-37`).
     pub fn validate(&self) -> Result<(), DevToolsError> {
         let non_neg_finite = [
             ("paste_weight", self.paste_weight),
@@ -111,6 +118,19 @@ impl NgramParams {
                 reason: "must be in 1..=256".to_owned(),
             });
         }
+        if self.cache_window > MAX_CACHE_WINDOW {
+            return Err(DevToolsError::InvalidConfig {
+                field: "cache_window",
+                reason: format!("must be <= {MAX_CACHE_WINDOW}"),
+            });
+        }
+        if self.session_prompts > MAX_SESSION_PROMPTS {
+            return Err(DevToolsError::InvalidConfig {
+                field: "session_prompts",
+                reason: format!("must be <= {MAX_SESSION_PROMPTS}"),
+            });
+        }
+        self.limits.validate()?;
         Ok(())
     }
 }
@@ -126,9 +146,22 @@ pub struct SessionCache {
 impl SessionCache {
     /// Push a prompt's word IDs into the bounded rolling session window.
     pub fn push(&mut self, words: Vec<u32>, capacity: usize, vocab: &Vocab) {
+        self.push_bounded(words, capacity, usize::MAX, vocab);
+    }
+
+    /// Push at most `max_words_per_prompt` word IDs into the bounded rolling session window.
+    pub fn push_bounded(
+        &mut self,
+        mut words: Vec<u32>,
+        capacity: usize,
+        max_words_per_prompt: usize,
+        vocab: &Vocab,
+    ) {
         if capacity == 0 {
             return;
         }
+        words.truncate(max_words_per_prompt);
+        words.shrink_to_fit();
         for &word_id in &words {
             let entry = self.counts.entry(word_id).or_default();
             *entry = entry.saturating_add(1);
@@ -147,6 +180,36 @@ impl SessionCache {
             }
         }
         self.resort(vocab);
+    }
+
+    /// Evict the oldest retained prompt from the session window, returning `true` if one existed.
+    pub fn pop_oldest(&mut self, vocab: &Vocab) -> bool {
+        let Some(old_prompt) = self.prompts.pop_front() else {
+            return false;
+        };
+        for word_id in old_prompt {
+            if let Some(count) = self.counts.get_mut(&word_id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.counts.remove(&word_id);
+                }
+            }
+        }
+        self.resort(vocab);
+        true
+    }
+
+    /// Estimated heap bytes occupied by retained session prompts and lookup tables.
+    pub fn heap_bytes(&self) -> usize {
+        let prompt_vecs: usize = self
+            .prompts
+            .iter()
+            .map(|prompt| prompt.capacity().saturating_mul(4).saturating_add(24))
+            .sum();
+        prompt_vecs
+            .saturating_add(self.prompts.capacity().saturating_mul(24))
+            .saturating_add(self.counts.capacity().saturating_mul(16))
+            .saturating_add(self.sorted.capacity().saturating_mul(8))
     }
 
     fn resort(&mut self, vocab: &Vocab) {

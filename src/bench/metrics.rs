@@ -1,6 +1,9 @@
 //! Shared benchmark metrics (`ttft_ms`, `tps`, `score`) and bounded resource budgets (`CS-37`).
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    time::{Duration, Instant},
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -8,6 +11,96 @@ use crate::{
     error::DevToolsError,
     num::{u64_to_f64, usize_to_f64, usize_to_u64_sat},
 };
+
+/// Monotonic elapsed-time source immune to wall-clock / NTP adjustments (`CS-51`, `CS-52`).
+pub trait MonotonicClock: Send + Sync {
+    /// Monotonically non-decreasing elapsed duration since this clock's fixed origin.
+    fn elapsed(&self) -> Duration;
+
+    /// Elapsed milliseconds since this clock's origin (saturating at `u64::MAX`).
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Elapsed milliseconds with sub-millisecond floating-point precision.
+    fn elapsed_ms_f64(&self) -> f64 {
+        self.elapsed().as_secs_f64() * 1_000.0
+    }
+}
+
+/// Process-local monotonic clock backed by [`Instant`].
+#[derive(Debug, Clone)]
+pub struct InstantMonotonicClock {
+    origin: Instant,
+}
+
+impl InstantMonotonicClock {
+    /// Capture the current [`Instant`] as the zero origin for subsequent readings.
+    pub fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+        }
+    }
+}
+
+impl Default for InstantMonotonicClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MonotonicClock for InstantMonotonicClock {
+    fn elapsed(&self) -> Duration {
+        self.origin.elapsed()
+    }
+}
+
+/// Deterministic controllable [`MonotonicClock`] for tests (`CS-51`, `CS-52`).
+///
+/// Advances strictly monotonically via [`Self::advance`] / [`Self::advance_ms`] and never
+/// moves backward.
+#[derive(Debug, Default)]
+pub struct ManualMonotonicClock {
+    elapsed_nanos: AtomicU64,
+}
+
+impl ManualMonotonicClock {
+    /// Construct a manual monotonic clock starting at zero elapsed duration.
+    pub const fn new() -> Self {
+        Self {
+            elapsed_nanos: AtomicU64::new(0),
+        }
+    }
+
+    /// Advance the monotonic clock by `delta_ms` milliseconds (saturating at `u64::MAX` ns).
+    pub fn advance_ms(&self, delta_ms: u64) {
+        self.advance(Duration::from_millis(delta_ms));
+    }
+
+    /// Advance the monotonic clock by `delta` (saturating, never moving backward).
+    pub fn advance(&self, delta: Duration) {
+        let add_nanos = u64::try_from(delta.as_nanos()).unwrap_or(u64::MAX);
+        let mut current = self.elapsed_nanos.load(Ordering::Acquire);
+        loop {
+            let next = current.saturating_add(add_nanos);
+            match self.elapsed_nanos.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
+
+impl MonotonicClock for ManualMonotonicClock {
+    fn elapsed(&self) -> Duration {
+        Duration::from_nanos(self.elapsed_nanos.load(Ordering::Acquire))
+    }
+}
 
 /// Default maximum concurrent provider requests per benchmark run.
 pub const DEFAULT_BENCH_CONCURRENCY: usize = 4;

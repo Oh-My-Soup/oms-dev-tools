@@ -228,4 +228,23 @@ impl Vocab {
             .saturating_add(self.overflow.capacity().saturating_mul(4))
             .saturating_add(self.index.capacity().saturating_mul(4))
     }
+
+    /// Worst-case additional heap bytes required to intern one unseen word of `word_len` bytes.
+    pub fn projected_intern_growth(&self, word_len: usize) -> usize {
+        let mut growth = 0usize;
+        if self.text.len().saturating_add(word_len) > self.text.capacity() {
+            growth = growth.saturating_add(self.text.capacity().max(word_len).max(16));
+        }
+        if self.ends.len() == self.ends.capacity() {
+            growth = growth.saturating_add(self.ends.capacity().max(4).saturating_mul(4));
+        }
+        if self.overflow.len() == self.overflow.capacity() {
+            growth = growth.saturating_add(self.overflow.capacity().max(4).saturating_mul(4));
+        }
+        if self.ends.len().saturating_add(2).saturating_mul(4) > self.index.len().saturating_mul(3)
+        {
+            growth = growth.saturating_add(self.index.len().max(16).saturating_mul(4));
+        }
+        growth
+    }
 }

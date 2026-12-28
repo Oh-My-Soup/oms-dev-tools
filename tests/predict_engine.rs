@@ -3,11 +3,11 @@
 use std::sync::Arc;
 
 use oms_dev_tools::{
-    DevToolsError, NgramParams, NgramPredictor, PredictCompareHarness, PredictQuery,
-    PredictSuggestion, ProseBlender, WebPrior, WordPredictor,
+    DevToolsError, NgramModelLimits, NgramParams, NgramPredictor, PredictCompareHarness,
+    PredictQuery, PredictSuggestion, ProseBlender, WebPrior, WordPredictor,
     predict::{
-        WebBigramEntry, WebUnigramEntry, is_learnable, is_typed_like, mask_non_prose,
-        prose_fraction, prose_words,
+        MAX_CACHE_WINDOW, MAX_SESSION_PROMPTS, WebBigramEntry, WebUnigramEntry, is_learnable,
+        is_typed_like, mask_non_prose, model::NgramModel, prose_fraction, prose_words,
     },
 };
 use oms_sdk::FixedClock;
@@ -389,5 +389,263 @@ fn snapshot_persistence_rejects_traversal_paths_and_negative_float_counts() {
     assert!(matches!(
         decoded,
         Err(DevToolsError::Snapshot(ref msg)) if msg.contains("negative")
+    ));
+}
+
+#[test]
+fn ngram_model_enforces_vocab_word_ngram_tail_prompt_and_heap_bounds_before_allocation() {
+    // 1. Out-of-range session_prompts, cache_window, and model limits fail validation fail-closed.
+    assert!(matches!(
+        NgramPredictor::new(
+            NgramParams {
+                session_prompts: MAX_SESSION_PROMPTS + 1,
+                ..Default::default()
+            },
+            Arc::new(WebPrior::empty()),
+        ),
+        Err(DevToolsError::InvalidConfig {
+            field: "session_prompts",
+            ..
+        })
+    ));
+    assert!(matches!(
+        NgramPredictor::new(
+            NgramParams {
+                cache_window: MAX_CACHE_WINDOW + 1,
+                ..Default::default()
+            },
+            Arc::new(WebPrior::empty()),
+        ),
+        Err(DevToolsError::InvalidConfig {
+            field: "cache_window",
+            ..
+        })
+    ));
+    assert!(matches!(
+        NgramPredictor::new(
+            NgramParams {
+                limits: NgramModelLimits {
+                    max_vocab_words: 0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Arc::new(WebPrior::empty()),
+        ),
+        Err(DevToolsError::InvalidConfig {
+            field: "limits.max_vocab_words",
+            ..
+        })
+    ));
+
+    // 2. Enforce prompt bytes, prompt words, word length, vocab, bigram, trigram, tail, and heap caps.
+    let tight_limits = NgramModelLimits {
+        max_vocab_words: 6,
+        max_word_bytes: 12,
+        max_bigrams: 5,
+        max_trigram_pairs: 3,
+        max_trigrams: 4,
+        max_tail_words: 2,
+        max_tails_per_word: 2,
+        max_prompt_bytes: 96,
+        max_prompt_words: 8,
+        max_heap_bytes: 8_192,
+    };
+    let params = NgramParams {
+        session_prompts: 2,
+        limits: tight_limits,
+        ..Default::default()
+    };
+    let mut predictor =
+        NgramPredictor::new(params.clone(), Arc::new(WebPrior::empty())).expect("tight predictor");
+
+    // Oversized prompt bytes rejected before allocation.
+    let huge_prompt = "alpha ".repeat(40);
+    assert!(matches!(
+        predictor.try_observe(&huge_prompt),
+        Err(DevToolsError::BudgetExceeded {
+            resource: "ngram_prompt_bytes",
+            ..
+        })
+    ));
+    assert_eq!(predictor.learned_vocab_len(), 0);
+
+    // Oversized prompt word count rejected fail-closed by try_observe.
+    assert!(matches!(
+        predictor.try_observe("one two three four five six seven eight nine"),
+        Err(DevToolsError::BudgetExceeded {
+            resource: "ngram_prompt_words",
+            ..
+        })
+    ));
+    assert_eq!(predictor.learned_vocab_len(), 0);
+
+    // Oversized word (> max_word_bytes=12) is skipped, not interned.
+    predictor.observe("supercalifragilistic alpha beta");
+    assert_eq!(predictor.learned_vocab_len(), 2);
+
+    // Sustained distinct vocabulary, n-grams, and case-tail variants respect every limit strictly.
+    for prompt in [
+        "alpha beta gamma delta epsilon zeta eta theta",
+        "iota kappa lambda mu nu xi omicron pi",
+        "Alpha ALpha AlPha ALPHa ALPHA alpha",
+        "Beta BEta BeTa BETa BETA beta",
+        "Gamma GAmma GaMma GAMMa GAMMA gamma",
+    ] {
+        predictor.observe(prompt);
+    }
+
+    assert!(predictor.learned_vocab_len() <= tight_limits.max_vocab_words);
+    assert!(predictor.bigram_count() <= tight_limits.max_bigrams);
+    assert!(predictor.trigram_count() <= tight_limits.max_trigrams);
+    assert!(predictor.model_heap_bytes() <= tight_limits.max_heap_bytes);
+
+    // Pre-allocation rejection in NgramModel::try_with_words when extra words exceed vocab/heap cap.
+    let too_many_extra = vec!["aa", "bb", "cc", "dd", "ee", "ff", "gg"];
+    assert!(matches!(
+        NgramModel::try_with_words(params, Arc::new(WebPrior::empty()), too_many_extra),
+        Err(DevToolsError::BudgetExceeded {
+            resource: "ngram_vocab_words",
+            ..
+        })
+    ));
+
+    // Tight heap budget rejects large initial vocabulary before allocation.
+    let tiny_heap_params = NgramParams {
+        limits: NgramModelLimits {
+            max_heap_bytes: 4_096,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let many_words: Vec<String> = (0..500).map(|idx| format!("word{idx:04}")).collect();
+    let refs: Vec<&str> = many_words.iter().map(String::as_str).collect();
+    assert!(matches!(
+        NgramModel::try_with_words(tiny_heap_params, Arc::new(WebPrior::empty()), refs),
+        Err(DevToolsError::BudgetExceeded {
+            resource: "ngram_heap_bytes",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn ngram_snapshot_bounded_encoder_and_decoder_reject_over_budget_payloads() {
+    use std::io::Write;
+
+    use flate2::{Compression, write::GzEncoder};
+    use oms_dev_tools::predict::snapshot::{
+        MAX_SNAPSHOT_COMPRESSED_BYTES, SNAPSHOT_VERSION, decode, persist_atomic,
+    };
+    use sha2::{Digest, Sha256};
+
+    let prior = Arc::new(WebPrior::empty());
+    let mut predictor =
+        NgramPredictor::new(NgramParams::default(), Arc::clone(&prior)).expect("predictor");
+    for _ in 0..3 {
+        predictor.observe("bounded snapshot encoder verifies decompressed and compressed limits");
+        predictor.observe("verify strict table bounds during decode before allocation");
+    }
+
+    // 1. Bounded encoder fails closed when decompressed or compressed budget is exceeded.
+    assert!(matches!(
+        predictor.encode_snapshot_with_limits(32, 4_096),
+        Err(DevToolsError::BudgetExceeded {
+            resource: "ngram_snapshot_decompressed_bytes",
+            ..
+        })
+    ));
+    assert!(matches!(
+        predictor.encode_snapshot_with_limits(64 * 1024, 60),
+        Err(DevToolsError::BudgetExceeded {
+            resource: "ngram_snapshot_compressed_bytes",
+            ..
+        })
+    ));
+
+    // 2. Valid bounded snapshot always round-trips through decoder under matching limits,
+    //    and fails closed when decoded under stricter model table limits.
+    let encoded = predictor.encode_snapshot().expect("bounded encode ok");
+    let _restored =
+        NgramPredictor::decode_snapshot(&encoded, NgramParams::default(), Arc::clone(&prior))
+            .expect("round-trip decode succeeds");
+
+    let strict_vocab_params = NgramParams {
+        limits: NgramModelLimits {
+            max_vocab_words: 3,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert!(matches!(
+        NgramPredictor::decode_snapshot(&encoded, strict_vocab_params, Arc::clone(&prior)),
+        Err(DevToolsError::BudgetExceeded {
+            resource: "ngram_vocab_words",
+            ..
+        })
+    ));
+
+    let strict_bigram_params = NgramParams {
+        limits: NgramModelLimits {
+            max_bigrams: 2,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert!(matches!(
+        NgramPredictor::decode_snapshot(&encoded, strict_bigram_params, Arc::clone(&prior)),
+        Err(DevToolsError::BudgetExceeded {
+            resource: "ngram_bigrams",
+            ..
+        })
+    ));
+
+    let strict_session_params = NgramParams {
+        session_prompts: 1,
+        ..Default::default()
+    };
+    assert!(matches!(
+        NgramPredictor::decode_snapshot(&encoded, strict_session_params, Arc::clone(&prior)),
+        Err(DevToolsError::BudgetExceeded {
+            resource: "ngram_session_prompts",
+            ..
+        })
+    ));
+
+    // 3. Crafted snapshot with duplicate word entries is rejected fail-closed.
+    let mut dup_payload = Vec::new();
+    dup_payload.extend_from_slice(&2.0_f64.to_le_bytes()); // total
+    dup_payload.extend_from_slice(&2u32.to_le_bytes()); // 2 words
+    for _ in 0..2 {
+        dup_payload.extend_from_slice(&5u16.to_le_bytes());
+        dup_payload.extend_from_slice(b"hello");
+        dup_payload.extend_from_slice(&1.0_f64.to_le_bytes());
+        dup_payload.extend_from_slice(&1u32.to_le_bytes());
+    }
+    for _ in 0..5 {
+        dup_payload.extend_from_slice(&0u32.to_le_bytes());
+    }
+    let digest = Sha256::digest(&dup_payload);
+    let mut framed = Vec::new();
+    framed.extend_from_slice(b"OMSNGM\0\0");
+    framed.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
+    framed.extend_from_slice(&digest);
+    let mut gz = GzEncoder::new(framed, Compression::fast());
+    gz.write_all(&dup_payload).expect("write");
+    let dup_bytes = gz.finish().expect("finish");
+    assert!(matches!(
+        decode(&dup_bytes, NgramParams::default(), prior),
+        Err(DevToolsError::Snapshot(ref msg)) if msg.contains("duplicate")
+    ));
+
+    // 4. persist_atomic rejects payloads larger than MAX_SNAPSHOT_COMPRESSED_BYTES.
+    let dir = TempDir::new().expect("temp dir");
+    let oversized = vec![0u8; MAX_SNAPSHOT_COMPRESSED_BYTES + 1];
+    assert!(matches!(
+        persist_atomic(dir.path(), "ngram.snapshot", &oversized),
+        Err(DevToolsError::BudgetExceeded {
+            resource: "ngram_snapshot_compressed_bytes",
+            ..
+        })
     ));
 }
