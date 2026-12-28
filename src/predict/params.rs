@@ -1,6 +1,6 @@
 //! Tuning parameters, session topic cache, and casing helpers for [`crate::predict::NgramPredictor`].
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -182,7 +182,92 @@ impl SessionCache {
         self.resort(vocab);
     }
 
-    /// Evict the oldest retained prompt from the session window, returning `true` if one existed.
+    /// Construct a bounded [`SessionCache`] from validated prompts (oldest first) within
+    /// `session_budget_bytes`, retaining the newest prompts that fit without sorting per prompt.
+    pub(crate) fn from_restored_bounded(
+        prompts: Vec<Vec<u32>>,
+        capacity: usize,
+        max_words_per_prompt: usize,
+        session_budget_bytes: usize,
+        vocab: &Vocab,
+    ) -> Self {
+        if capacity == 0 || max_words_per_prompt == 0 || session_budget_bytes == 0 {
+            return Self::default();
+        }
+        let vocab_len = vocab.len();
+        let skip = prompts.len().saturating_sub(capacity);
+        let mut counts: FastMap<u32, u32> = FastMap::default();
+        let mut prompt_seen: HashSet<u32> = HashSet::new();
+        let mut kept_rev: Vec<Vec<u32>> = Vec::new();
+        let mut kept_prompt_bytes = 0usize;
+
+        for mut prompt in prompts.into_iter().skip(skip).rev() {
+            prompt.retain(|&id| usize::try_from(id).is_ok_and(|idx| idx < vocab_len));
+            prompt.truncate(max_words_per_prompt);
+            if prompt.is_empty() {
+                continue;
+            }
+            let prompt_bytes = prompt.len().saturating_mul(4).saturating_add(24);
+            let next_prompt_bytes = kept_prompt_bytes.saturating_add(prompt_bytes);
+            let next_deque_bytes = kept_rev.len().saturating_add(1).saturating_mul(24);
+            if next_prompt_bytes.saturating_add(next_deque_bytes) > session_budget_bytes {
+                break;
+            }
+            prompt_seen.clear();
+            let mut unseen_ids = 0usize;
+            for &id in &prompt {
+                if !counts.contains_key(&id) && prompt_seen.insert(id) {
+                    unseen_ids = unseen_ids.saturating_add(1);
+                }
+            }
+            let next_unique = counts.len().saturating_add(unseen_ids);
+            let next_counts_bytes = if next_unique == 0 {
+                0
+            } else {
+                next_unique
+                    .saturating_mul(8)
+                    .div_ceil(7)
+                    .next_power_of_two()
+                    .max(4)
+                    .saturating_mul(16)
+            };
+            let next_sorted_bytes = next_unique.saturating_mul(8);
+            let projected = next_prompt_bytes
+                .saturating_add(next_deque_bytes)
+                .saturating_add(next_counts_bytes)
+                .saturating_add(next_sorted_bytes);
+            if projected > session_budget_bytes {
+                break;
+            }
+            prompt.shrink_to_fit();
+            for &word_id in &prompt {
+                let entry = counts.entry(word_id).or_default();
+                *entry = entry.saturating_add(1);
+            }
+            kept_prompt_bytes = next_prompt_bytes;
+            kept_rev.push(prompt);
+        }
+
+        if kept_rev.is_empty() {
+            return Self::default();
+        }
+        let mut ordered = VecDeque::with_capacity(kept_rev.len());
+        for prompt in kept_rev.into_iter().rev() {
+            ordered.push_back(prompt);
+        }
+        counts.shrink_to_fit();
+        let mut sorted = Vec::with_capacity(counts.len());
+        sorted.extend(counts.iter().map(|(&id, &count)| (id, count)));
+        sorted.sort_unstable_by(|left, right| vocab.word(left.0).cmp(vocab.word(right.0)));
+        Self {
+            prompts: ordered,
+            counts,
+            sorted,
+        }
+    }
+
+    /// Evict the oldest retained prompt from the session window, shrinking capacities so
+    /// measured [`Self::heap_bytes`] reflects reclaimed memory.
     pub fn pop_oldest(&mut self, vocab: &Vocab) -> bool {
         let Some(old_prompt) = self.prompts.pop_front() else {
             return false;
@@ -195,7 +280,16 @@ impl SessionCache {
                 }
             }
         }
-        self.resort(vocab);
+        if self.prompts.is_empty() {
+            self.prompts = VecDeque::new();
+            self.counts = FastMap::default();
+            self.sorted = Vec::new();
+        } else {
+            self.prompts.shrink_to_fit();
+            self.counts.shrink_to_fit();
+            self.resort(vocab);
+            self.sorted.shrink_to_fit();
+        }
         true
     }
 

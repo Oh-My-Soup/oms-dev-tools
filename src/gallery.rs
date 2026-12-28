@@ -5,6 +5,9 @@
 //! zero network access.
 
 pub mod catalog;
+mod catalog_codec;
+mod catalog_json;
+mod catalog_reader;
 pub mod snapshot;
 
 pub use self::{

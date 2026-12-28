@@ -33,6 +33,33 @@ impl Vocab {
         vocab
     }
 
+    /// Build a vocabulary with pre-sized buffers for a known `(word_count, text_bytes)` footprint.
+    pub(crate) fn from_sorted_exact<'word>(
+        word_count: usize,
+        text_bytes: usize,
+        sorted: impl IntoIterator<Item = &'word str>,
+    ) -> Self {
+        let index_slots = word_count
+            .saturating_mul(4)
+            .div_ceil(3)
+            .saturating_add(1)
+            .next_power_of_two()
+            .max(16);
+        let mut vocab = Self {
+            text: String::with_capacity(text_bytes),
+            ends: Vec::with_capacity(word_count),
+            base: 0,
+            overflow: Vec::new(),
+            index: vec![NO_ID; index_slots],
+            shift: 64_u32.saturating_sub(index_slots.trailing_zeros()),
+        };
+        for word in sorted {
+            vocab.push(word);
+        }
+        vocab.base = vocab.ends.len();
+        vocab
+    }
+
     fn push(&mut self, word: &str) -> u32 {
         let id = u32::try_from(self.ends.len()).unwrap_or(NO_ID.saturating_sub(1));
         self.text.push_str(word);

@@ -42,7 +42,12 @@ pub use self::{
         ProseWord, is_js_space, is_learnable, is_letter, is_typed_like, is_word_char,
         mask_non_prose, prose_fraction, prose_words,
     },
-    web::{WebBigramEntry, WebPrior, WebUnigramEntry},
+    web::{
+        MAX_WEB_PRIOR_BIGRAMS, MAX_WEB_PRIOR_DICT_BYTES, MAX_WEB_PRIOR_DICT_WORDS,
+        MAX_WEB_PRIOR_HEAP_BYTES, MAX_WEB_PRIOR_WORD_BYTES, MAX_WEB_PRIOR_WORD_TEXT_BYTES,
+        MAX_WEB_PRIOR_WORDS, MIN_WEB_PRIOR_HEAP_BYTES, WebBigramEntry, WebPrior, WebPriorLimits,
+        WebUnigramEntry,
+    },
 };
 
 /// Editor state passed to a word-completion engine.

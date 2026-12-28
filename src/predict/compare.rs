@@ -8,7 +8,12 @@ use serde::{Deserialize, Serialize};
 use crate::{
     error::DevToolsError,
     num::{usize_to_f64, usize_to_u64_sat},
-    predict::{PredictQuery, PredictSuggestion, WordPredictor, prose::prose_words},
+    predict::{
+        PredictQuery, PredictSuggestion, WordPredictor,
+        limits::MAX_CACHE_WINDOW,
+        prose::prose_words,
+        query::{leading_window, trailing_window},
+    },
 };
 
 /// Maximum engine lanes permitted in a single [`PredictCompareHarness`] (`CS-37`).
@@ -106,11 +111,20 @@ impl PredictCompareHarness {
     }
 
     /// Query every lane side by side without teaching or sending feedback to any lane.
+    ///
+    /// Windows `query.before` to at most [`MAX_CACHE_WINDOW`] trailing bytes before passing
+    /// it to lanes or copying into [`CompareStepReport`].
     pub fn compare(&mut self, query: &PredictQuery<'_>) -> CompareStepReport {
+        let before_window = trailing_window(query.before, MAX_CACHE_WINDOW);
+        let prefix_window = leading_window(query.prefix, MAX_CACHE_WINDOW);
+        let bounded_query = PredictQuery {
+            before: before_window,
+            prefix: query.prefix,
+        };
         let mut results = Vec::with_capacity(self.lanes.len());
         for lane in &mut self.lanes {
             let started = self.clock.now_unix_ms();
-            let suggestion = lane.complete(query);
+            let suggestion = lane.complete(&bounded_query);
             let elapsed_ms = self.clock.now_unix_ms().saturating_sub(started);
             let (suffix, confidence) = match suggestion {
                 Some(PredictSuggestion { suffix, confidence }) => (Some(suffix), Some(confidence)),
@@ -124,8 +138,8 @@ impl PredictCompareHarness {
             });
         }
         CompareStepReport {
-            before: query.before.to_owned(),
-            prefix: query.prefix.to_owned(),
+            before: before_window.to_owned(),
+            prefix: prefix_window.to_owned(),
             lanes: results,
         }
     }

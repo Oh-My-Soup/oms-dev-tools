@@ -1,12 +1,23 @@
 //! Left-context extraction shared between n-gram learning and query completion.
 
-use crate::predict::prose::is_letter;
+use crate::predict::{limits::MAX_MODEL_WORD_BYTES, prose::is_letter};
 
 /// Sentence/line start pseudo-word.
 pub const BOS: &str = "<s>";
 
 /// Maximum characters walked backward across a gap between words.
 const MAX_GAP_CHARS: usize = 64;
+
+/// Maximum trailing UTF-8 bytes required to extract two bounded left-context words,
+/// their intervening gaps, and each word's preceding boundary character.
+pub(crate) const fn context_tail_bytes(max_word_bytes: usize) -> usize {
+    let max_gap_bytes = MAX_GAP_CHARS.saturating_mul(4);
+    let max_word_with_boundary = max_word_bytes.saturating_add(4);
+    max_gap_bytes
+        .saturating_mul(2)
+        .saturating_add(max_word_with_boundary.saturating_mul(2))
+        .saturating_add(8)
+}
 
 /// One side of a left context window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,16 +82,25 @@ fn gap_start(text: &str, end: usize) -> usize {
     pos
 }
 
-fn word_ending_at(text: &str, end: usize, out: &mut String) -> Option<usize> {
+fn word_ending_at_bounded(
+    text: &str,
+    end: usize,
+    truncated_start: bool,
+    max_word_bytes: usize,
+    out: &mut String,
+) -> Option<usize> {
     let prefix = text.get(..end)?;
     let mut start = end;
     for (idx, ch) in prefix.char_indices().rev() {
         if !is_word_code(ch) {
             break;
         }
+        if end.saturating_sub(idx) > max_word_bytes {
+            return None;
+        }
         start = idx;
     }
-    if start == end {
+    if start == end || (start == 0 && truncated_start) {
         return None;
     }
     if let Some(before) = text.get(..start).and_then(|head| head.chars().next_back()) {
@@ -98,6 +118,10 @@ fn word_ending_at(text: &str, end: usize, out: &mut String) -> Option<usize> {
     out.clear();
     for ch in word.chars() {
         out.extend(ch.to_lowercase());
+        if out.len() > max_word_bytes {
+            out.clear();
+            return None;
+        }
     }
     Some(start)
 }
@@ -109,11 +133,40 @@ pub fn context_before(
     prev_prev_buf: &mut String,
     prev_buf: &mut String,
 ) -> LeftContext {
+    context_before_bounded(
+        text,
+        end,
+        false,
+        MAX_MODEL_WORD_BYTES,
+        prev_prev_buf,
+        prev_buf,
+    )
+}
+
+/// Extract bounded left context preceding `end` in `text`, respecting `max_word_bytes`
+/// and refusing to synthesize `Bos` when `truncated_start` indicates `text` was sliced
+/// from a larger prompt.
+pub(crate) fn context_before_bounded(
+    text: &str,
+    end: usize,
+    truncated_start: bool,
+    max_word_bytes: usize,
+    prev_prev_buf: &mut String,
+    prev_buf: &mut String,
+) -> LeftContext {
     let gap_one = gap_start(text, end);
     if gap_one == 0 {
+        let prev = if truncated_start {
+            match classify_gap(text.get(..end).unwrap_or("")) {
+                GapKind::Stop => ContextSlot::Bos,
+                GapKind::Join | GapKind::Break => ContextSlot::None,
+            }
+        } else {
+            ContextSlot::Bos
+        };
         return LeftContext {
             prev_prev: ContextSlot::None,
-            prev: ContextSlot::Bos,
+            prev,
         };
     }
     let Some(gap_one_str) = text.get(gap_one..end) else {
@@ -138,7 +191,9 @@ pub fn context_before(
         GapKind::Join => {}
     }
 
-    let Some(prev_start) = word_ending_at(text, gap_one, prev_buf) else {
+    let Some(prev_start) =
+        word_ending_at_bounded(text, gap_one, truncated_start, max_word_bytes, prev_buf)
+    else {
         return LeftContext {
             prev_prev: ContextSlot::None,
             prev: ContextSlot::None,
@@ -146,8 +201,16 @@ pub fn context_before(
     };
     let gap_two = gap_start(text, prev_start);
     if gap_two == 0 {
+        let prev_prev = if truncated_start {
+            match classify_gap(text.get(..prev_start).unwrap_or("")) {
+                GapKind::Stop => ContextSlot::Bos,
+                GapKind::Join | GapKind::Break => ContextSlot::None,
+            }
+        } else {
+            ContextSlot::Bos
+        };
         return LeftContext {
-            prev_prev: ContextSlot::Bos,
+            prev_prev,
             prev: ContextSlot::Word,
         };
     }
@@ -167,7 +230,15 @@ pub fn context_before(
             prev: ContextSlot::Word,
         },
         GapKind::Join => {
-            let prev_prev_slot = if word_ending_at(text, gap_two, prev_prev_buf).is_some() {
+            let prev_prev_slot = if word_ending_at_bounded(
+                text,
+                gap_two,
+                truncated_start,
+                max_word_bytes,
+                prev_prev_buf,
+            )
+            .is_some()
+            {
                 ContextSlot::Word
             } else {
                 ContextSlot::None

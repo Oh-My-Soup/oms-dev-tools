@@ -3,11 +3,15 @@
 use crate::{
     num::usize_to_f64,
     predict::{
+        limits::{MAX_CACHE_WINDOW, MAX_MODEL_WORD_BYTES},
         model::{NONE, NgramModel},
         params::plain_suffix,
         prose::is_letter,
         structures::Followers,
-        text::{ContextSlot, LeftContext, case_tail_into, context_before, lowercase_into},
+        text::{
+            ContextSlot, LeftContext, case_tail_into, context_before_bounded, context_tail_bytes,
+            lowercase_into,
+        },
         web::NO_SLOT,
     },
 };
@@ -43,10 +47,14 @@ enum Pick {
 
 /// Query scratch reused across consecutive keystrokes of one word.
 pub struct QueryState {
-    before: String,
+    before_tail: String,
+    tail_truncated: bool,
     version: u64,
     window: String,
-    window_at: usize,
+    cache_offset: usize,
+    cached_cache_enabled: bool,
+    cached_cache_window: usize,
+    cached_max_word_bytes: usize,
     prev_prev: String,
     prev: String,
     context: LeftContext,
@@ -65,10 +73,14 @@ pub struct QueryState {
 impl Default for QueryState {
     fn default() -> Self {
         Self {
-            before: String::new(),
+            before_tail: String::new(),
+            tail_truncated: false,
             version: u64::MAX,
             window: String::new(),
-            window_at: 0,
+            cache_offset: 0,
+            cached_cache_enabled: false,
+            cached_cache_window: 0,
+            cached_max_word_bytes: 0,
             prev_prev: String::new(),
             prev: String::new(),
             context: LeftContext {
@@ -124,38 +136,102 @@ fn floor_char_boundary(text: &str, mut index: usize) -> usize {
     index
 }
 
+/// Return the trailing slice of `text` containing at most `max_bytes` UTF-8 bytes on a valid
+/// character boundary without allocating.
+pub(crate) fn trailing_window(text: &str, max_bytes: usize) -> &str {
+    let start = ceil_char_boundary(text, text.len().saturating_sub(max_bytes));
+    text.get(start..).unwrap_or("")
+}
+
+/// Return the leading slice of `text` containing at most `max_bytes` UTF-8 bytes on a valid
+/// character boundary without allocating.
+pub(crate) fn leading_window(text: &str, max_bytes: usize) -> &str {
+    let end = floor_char_boundary(text, max_bytes);
+    text.get(..end).unwrap_or("")
+}
+
+fn effective_max_word_bytes(model: &NgramModel) -> usize {
+    model
+        .params
+        .limits
+        .max_word_bytes
+        .clamp(4, MAX_MODEL_WORD_BYTES)
+        .max(model.web.max_word_bytes())
+}
+
 impl QueryState {
     /// Heap bytes held by query scratch buffers.
     pub const fn heap_bytes(&self) -> usize {
-        self.before
+        self.before_tail
             .capacity()
             .saturating_add(self.window.capacity())
+            .saturating_add(self.prev_prev.capacity())
+            .saturating_add(self.prev.capacity())
             .saturating_add(self.cands.capacity().saturating_mul(size_of::<Candidate>()))
             .saturating_add(self.stamp.capacity().saturating_mul(4))
             .saturating_add(self.slot.capacity().saturating_mul(4))
+            .saturating_add(self.heap.capacity().saturating_mul(4))
+            .saturating_add(self.top.capacity().saturating_mul(4))
+            .saturating_add(self.tail.capacity())
+            .saturating_add(self.key_buf.capacity())
+            .saturating_add(self.cache_prev_prev.capacity())
+            .saturating_add(self.cache_prev.capacity())
     }
 
     fn load(&mut self, model: &NgramModel, before: &str) {
-        if self.version == model.version && self.before == before {
-            return;
-        }
-        self.before.clear();
-        self.before.push_str(before);
-        self.version = model.version;
-        self.context = context_before(before, before.len(), &mut self.prev_prev, &mut self.prev);
-        let at = ceil_char_boundary(
-            before,
-            before.len().saturating_sub(model.params.cache_window),
-        );
-        self.window_at = at;
-        if model.params.cache_weight > 0.0 {
-            lowercase_aligned(before.get(at..).unwrap_or(""), &mut self.window);
+        let max_word_bytes = effective_max_word_bytes(model);
+        let cache_enabled = model.params.cache_weight > 0.0;
+        let effective_cache_window = if cache_enabled {
+            model.params.cache_window.min(MAX_CACHE_WINDOW)
         } else {
-            self.window.clear();
-        }
+            0
+        };
+        let retained_bytes = effective_cache_window.max(context_tail_bytes(max_word_bytes));
+        let tail_start = ceil_char_boundary(before, before.len().saturating_sub(retained_bytes));
+        let tail_truncated = tail_start > 0;
+        let tail_slice = before.get(tail_start..).unwrap_or("");
+
         if self.stamp.len() < model.vocab.len() {
             self.stamp.resize(model.vocab.len(), 0);
             self.slot.resize(model.vocab.len(), 0);
+        }
+        if self.version == model.version
+            && self.tail_truncated == tail_truncated
+            && self.cached_cache_enabled == cache_enabled
+            && self.cached_cache_window == effective_cache_window
+            && self.cached_max_word_bytes == max_word_bytes
+            && self.before_tail == tail_slice
+        {
+            return;
+        }
+
+        self.before_tail.clear();
+        self.before_tail.push_str(tail_slice);
+        self.tail_truncated = tail_truncated;
+        self.version = model.version;
+        self.cached_cache_enabled = cache_enabled;
+        self.cached_cache_window = effective_cache_window;
+        self.cached_max_word_bytes = max_word_bytes;
+        self.context = context_before_bounded(
+            tail_slice,
+            tail_slice.len(),
+            tail_truncated,
+            max_word_bytes,
+            &mut self.prev_prev,
+            &mut self.prev,
+        );
+        let cache_offset = ceil_char_boundary(
+            tail_slice,
+            tail_slice.len().saturating_sub(effective_cache_window),
+        );
+        self.cache_offset = cache_offset;
+        if cache_enabled && effective_cache_window > 0 {
+            lowercase_aligned(
+                tail_slice.get(cache_offset..).unwrap_or(""),
+                &mut self.window,
+            );
+        } else {
+            self.window.clear();
         }
     }
 
@@ -166,9 +242,21 @@ impl QueryState {
         before: &str,
         prefix: &str,
     ) -> Option<(String, f64)> {
-        lowercase_into(prefix, &mut self.key_buf);
+        let max_word_bytes = effective_max_word_bytes(model);
+        let max_candidate_bytes = if model.params.cache_weight > 0.0 {
+            max_word_bytes.max(model.params.cache_window.min(MAX_CACHE_WINDOW))
+        } else {
+            max_word_bytes
+        };
+        if prefix.is_empty() || prefix.len() > max_candidate_bytes.saturating_mul(4) {
+            return None;
+        }
         let prefix_chars = prefix.chars().count();
-        if prefix_chars == 0 || self.key_buf.chars().count() != prefix_chars {
+        if prefix_chars == 0 || prefix_chars >= max_candidate_bytes {
+            return None;
+        }
+        lowercase_into(prefix, &mut self.key_buf);
+        if self.key_buf.chars().count() != prefix_chars {
             return None;
         }
         self.load(model, before);
@@ -190,9 +278,9 @@ impl QueryState {
             Pick::Local(start_u32, end_u32) => {
                 let start_rel = usize::try_from(start_u32).unwrap_or(0);
                 let end_rel = usize::try_from(end_u32).unwrap_or(start_rel);
-                let start_abs = start_rel.saturating_add(self.window_at);
-                let end_abs = end_rel.saturating_add(self.window_at);
-                if let Some(surface) = self.before.get(start_abs..end_abs) {
+                let start_in_tail = start_rel.saturating_add(self.cache_offset);
+                let end_in_tail = end_rel.saturating_add(self.cache_offset);
+                if let Some(surface) = self.before_tail.get(start_in_tail..end_in_tail) {
                     let mut form = String::new();
                     case_tail_into(surface, &mut form);
                     if form.starts_with(self.tail.as_str()) {
@@ -546,9 +634,11 @@ impl QueryState {
                     let distance = usize_to_f64(total.saturating_sub(idx));
                     let mut weight = (-distance / params.cache_decay).exp();
                     if params.cache_context_boost > 0.0 && self.context.prev != ContextSlot::None {
-                        let seen = context_before(
+                        let seen = context_before_bounded(
                             &window,
                             idx,
+                            self.tail_truncated || self.cache_offset > 0,
+                            self.cached_max_word_bytes,
                             &mut self.cache_prev_prev,
                             &mut self.cache_prev,
                         );

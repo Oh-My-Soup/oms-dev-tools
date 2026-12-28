@@ -78,14 +78,26 @@ pub struct NgramModel {
 }
 
 impl NgramModel {
-    /// Construct a fresh model seeded with `web` and the sentence-start pseudo-word.
-    pub fn new(params: NgramParams, web: Arc<WebPrior>) -> Self {
-        Self::with_words(params, web, Vec::new())
+    /// Construct a validated fresh model seeded with `web` and the sentence-start pseudo-word,
+    /// failing closed before allocation if `params` or resource limits are invalid (`CS-37`).
+    pub fn new(params: NgramParams, web: Arc<WebPrior>) -> Result<Self, DevToolsError> {
+        Self::try_new(params, web)
     }
 
     /// Construct a validated fresh model fail-closed before allocation (`CS-37`).
     pub fn try_new(params: NgramParams, web: Arc<WebPrior>) -> Result<Self, DevToolsError> {
         Self::try_with_words(params, web, Vec::new())
+    }
+
+    /// Construct a validated model whose sorted base holds `web`, `BOS`, and `extra`,
+    /// failing closed before allocation if `params`, word length, vocabulary, or heap caps
+    /// are exceeded (`CS-37`).
+    pub fn with_words(
+        params: NgramParams,
+        web: Arc<WebPrior>,
+        extra: Vec<&str>,
+    ) -> Result<Self, DevToolsError> {
+        Self::try_with_words(params, web, extra)
     }
 
     /// Construct a validated model whose sorted base holds `web`, `BOS`, and `extra`,
@@ -149,7 +161,14 @@ impl NgramModel {
             extra.push(BOS);
             extra.sort_unstable();
         }
-        let model = Self::build_unchecked(params, web, extra, base_prior_words);
+        let model = Self::build_validated(
+            params,
+            web,
+            extra,
+            base_prior_words,
+            total_vocab_len,
+            total_text_bytes,
+        );
         if model.heap_bytes() > limits.max_heap_bytes {
             return Err(budget_exceeded(
                 "ngram_heap_bytes",
@@ -160,33 +179,13 @@ impl NgramModel {
         Ok(model)
     }
 
-    /// Construct a model whose sorted base holds `web`, `BOS`, and bounded `extra`.
-    pub fn with_words(params: NgramParams, web: Arc<WebPrior>, mut extra: Vec<&str>) -> Self {
-        let max_word_bytes = params.limits.max_word_bytes;
-        let max_vocab_words = params.limits.max_vocab_words;
-        extra.retain(|&word| {
-            !word.is_empty()
-                && word != BOS
-                && word.len() <= max_word_bytes
-                && web.words.find(word).is_none()
-        });
-        extra.sort_unstable();
-        extra.dedup();
-        extra.truncate(max_vocab_words);
-        let has_bos_in_web = web.words.find(BOS).is_some();
-        let base_prior_words = web.len().saturating_add(usize::from(!has_bos_in_web));
-        if !has_bos_in_web {
-            extra.push(BOS);
-            extra.sort_unstable();
-        }
-        Self::build_unchecked(params, web, extra, base_prior_words)
-    }
-
-    fn build_unchecked(
+    fn build_validated(
         params: NgramParams,
         web: Arc<WebPrior>,
         extra: Vec<&str>,
         base_prior_words: usize,
+        total_vocab_len: usize,
+        total_text_bytes: usize,
     ) -> Self {
         let mut web_words = (0..web.len()).map(|idx| web.words.get(idx)).peekable();
         let mut extra_words = extra.into_iter().peekable();
@@ -195,7 +194,7 @@ impl NgramModel {
             (Some(_), _) => web_words.next(),
             (None, _) => extra_words.next(),
         });
-        let vocab = Vocab::from_sorted(merged);
+        let vocab = Vocab::from_sorted_exact(total_vocab_len, total_text_bytes, merged);
         let vocab_len = vocab.len();
         let mut web_id = vec![NONE; vocab_len];
         let mut web_to_id = vec![NONE; web.len()];
@@ -347,13 +346,41 @@ impl NgramModel {
     }
 
     /// Refill the session cache from restored prompt word IDs (oldest first) within bounds.
+    ///
+    /// Drops any prior session first, keeps only the trailing `session_prompts` entries with
+    /// valid in-range vocabulary IDs (`< self.vocab.len()`), truncates each prompt to
+    /// `max_prompt_words`, and enforces `max_heap_bytes` before retaining entries (`CS-37`).
     pub fn restore_session(&mut self, prompts: Vec<Vec<u32>>) {
-        let mut session = SessionCache::default();
-        let max_words = self.params.limits.max_prompt_words;
-        for prompt in prompts {
-            session.push_bounded(prompt, self.params.session_prompts, max_words, &self.vocab);
+        if self.params.validate().is_err() {
+            return;
         }
-        self.session = session;
+        self.session = SessionCache::default();
+        let capacity = self.params.session_prompts;
+        if capacity == 0 {
+            return;
+        }
+        let max_heap = self.params.limits.max_heap_bytes;
+        let base_heap = self.heap_bytes();
+        let session_budget = max_heap.saturating_sub(base_heap);
+        if session_budget == 0 {
+            return;
+        }
+        self.session = SessionCache::from_restored_bounded(
+            prompts,
+            capacity,
+            self.params.limits.max_prompt_words,
+            session_budget,
+            &self.vocab,
+        );
+        while self.heap_bytes() > max_heap {
+            let mut current = std::mem::take(&mut self.session);
+            let popped = current.pop_oldest(&self.vocab);
+            self.session = current;
+            if !popped {
+                self.session = SessionCache::default();
+                break;
+            }
+        }
     }
 
     /// Follower list of context word `ctx_id`, if any.
@@ -391,6 +418,7 @@ impl NgramModel {
     /// Learn from one submitted prompt, rejecting prompts exceeding configured byte/word caps
     /// fail-closed before allocating (`CS-37`).
     pub fn try_learn(&mut self, prompt: &str) -> Result<(), DevToolsError> {
+        self.params.validate()?;
         let limits = self.params.limits;
         if prompt.len() > limits.max_prompt_bytes {
             return Err(budget_exceeded(
@@ -413,6 +441,9 @@ impl NgramModel {
 
     /// Learn from one submitted prompt within configured resource bounds (`CS-37`).
     pub fn learn(&mut self, prompt: &str) {
+        if self.params.validate().is_err() {
+            return;
+        }
         let limits = self.params.limits;
         if prompt.len() > limits.max_prompt_bytes {
             return;

@@ -321,7 +321,7 @@ pub fn parse_gallery_states(tokens: &[&str]) -> Result<Vec<GalleryState>, DevToo
 }
 
 /// Named static variant used by composer and status-line segment fixtures.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GalleryVariantSpec {
     pub label: String,
     pub body_lines: Vec<String>,
@@ -331,14 +331,14 @@ pub struct GalleryVariantSpec {
 
 /// Measured footprint of a validated [`GalleryFixture`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct FixtureUsage {
-    bytes: usize,
-    variants: usize,
-    lines: usize,
+pub(crate) struct FixtureUsage {
+    pub(crate) bytes: usize,
+    pub(crate) variants: usize,
+    pub(crate) lines: usize,
 }
 
 /// Deterministic fixture definition for one gallery entry.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct GalleryFixture {
     pub id: String,
     pub surface: GallerySurface,
@@ -611,47 +611,40 @@ fn check_budget(resource: &'static str, observed: usize, max: usize) -> Result<(
     Ok(())
 }
 
-#[derive(Deserialize)]
-struct RawGalleryCatalog {
-    fixtures: BTreeMap<(GallerySurface, String), GalleryFixture>,
-}
-
 /// Registry of offline visual fixtures ordered deterministically by `(surface, id)`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(try_from = "RawGalleryCatalog")]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct GalleryCatalog {
     fixtures: BTreeMap<(GallerySurface, String), GalleryFixture>,
-    #[serde(skip)]
     usage_by_key: BTreeMap<(GallerySurface, String), FixtureUsage>,
-    #[serde(skip)]
     limits: GalleryCatalogLimits,
-    #[serde(skip)]
     total_bytes: usize,
-    #[serde(skip)]
     total_variants: usize,
-    #[serde(skip)]
     total_lines: usize,
 }
 
-impl TryFrom<RawGalleryCatalog> for GalleryCatalog {
-    type Error = DevToolsError;
-
-    fn try_from(raw: RawGalleryCatalog) -> Result<Self, Self::Error> {
-        let mut catalog = Self::new();
-        for ((key_surface, key_id), fixture) in raw.fixtures {
-            if fixture.surface != key_surface || fixture.id != key_id {
-                return Err(DevToolsError::InvalidConfig {
-                    field: "fixtures",
-                    reason: "catalog map key does not match fixture surface and id".to_owned(),
-                });
-            }
-            catalog.register(fixture)?;
-        }
-        Ok(catalog)
-    }
-}
-
 impl GalleryCatalog {
+    pub(crate) const fn from_validated_parts(
+        fixtures: BTreeMap<(GallerySurface, String), GalleryFixture>,
+        usage_by_key: BTreeMap<(GallerySurface, String), FixtureUsage>,
+        limits: GalleryCatalogLimits,
+        total_bytes: usize,
+        total_variants: usize,
+        total_lines: usize,
+    ) -> Self {
+        Self {
+            fixtures,
+            usage_by_key,
+            limits,
+            total_bytes,
+            total_variants,
+            total_lines,
+        }
+    }
+
+    pub(crate) const fn fixtures_map(&self) -> &BTreeMap<(GallerySurface, String), GalleryFixture> {
+        &self.fixtures
+    }
+
     /// Create an empty gallery catalog using default [`GalleryCatalogLimits`].
     pub fn new() -> Self {
         Self::default()
@@ -874,6 +867,9 @@ impl GalleryCatalog {
 
     /// Look up one fixture by `(surface, id)`.
     pub fn get(&self, surface: GallerySurface, id: &str) -> Option<&GalleryFixture> {
+        if id.len() > self.limits.max_id_bytes {
+            return None;
+        }
         self.fixtures.get(&(surface, id.to_owned()))
     }
 }

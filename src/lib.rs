@@ -38,6 +38,6 @@ pub use self::{
     },
     predict::{
         NgramModelLimits, NgramParams, NgramPredictor, PredictCompareHarness, PredictQuery,
-        PredictSuggestion, ProseBlender, WebPrior, WordPredictor,
+        PredictSuggestion, ProseBlender, WebPrior, WebPriorLimits, WordPredictor,
     },
 };

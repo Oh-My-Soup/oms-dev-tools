@@ -2,11 +2,17 @@
 //!
 //! Unlike process-global lazy caches, every [`WebPrior`] is constructed and owned per
 //! instance (or shared explicitly via `Arc<WebPrior>`), ensuring zero process-global
-//! mutable statics.
+//! mutable statics and enforcing pre-allocation word, bigram, dictionary, and heap
+//! limits (`CS-37`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::error::DevToolsError;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    error::DevToolsError,
+    predict::{limits::budget_exceeded, text::lowercase_into},
+};
 
 /// Sentinel value indicating no bigram slot for a given web vocabulary word.
 pub const NO_SLOT: u32 = u32::MAX;
@@ -16,6 +22,137 @@ pub const TRUSTED_WEB_COUNT: f64 = 200_000.0;
 
 /// Maximum unigram entries accepted by [`WebPrior::from_entries`] (`CS-37`).
 pub const MAX_WEB_PRIOR_WORDS: usize = 250_000;
+
+/// Maximum UTF-8 byte length of any single unigram, bigram token, or dictionary word (`CS-37`).
+pub const MAX_WEB_PRIOR_WORD_BYTES: usize = 256;
+
+/// Maximum aggregate UTF-8 byte length across all web unigram words (`CS-37`).
+pub const MAX_WEB_PRIOR_WORD_TEXT_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum bigram entries accepted by [`WebPrior::from_entries`] (`CS-37`).
+pub const MAX_WEB_PRIOR_BIGRAMS: usize = 500_000;
+
+/// Maximum dictionary-only entries accepted by [`WebPrior::from_entries`] (`CS-37`).
+pub const MAX_WEB_PRIOR_DICT_WORDS: usize = 250_000;
+
+/// Maximum aggregate UTF-8 byte length across all dictionary-only words (`CS-37`).
+pub const MAX_WEB_PRIOR_DICT_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum total heap footprint permitted for a single [`WebPrior`] (32 MiB, `CS-37`).
+pub const MAX_WEB_PRIOR_HEAP_BYTES: usize = 32 * 1024 * 1024;
+
+/// Minimum configurable [`WebPriorLimits::max_heap_bytes`] (256 bytes).
+pub const MIN_WEB_PRIOR_HEAP_BYTES: usize = 256;
+
+/// Validated pre-allocation resource bounds for [`WebPrior`] (`CS-37`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebPriorLimits {
+    pub max_words: usize,
+    pub max_word_bytes: usize,
+    pub max_word_text_bytes: usize,
+    pub max_bigrams: usize,
+    pub max_dict_words: usize,
+    pub max_dict_bytes: usize,
+    pub max_heap_bytes: usize,
+}
+
+impl Default for WebPriorLimits {
+    fn default() -> Self {
+        Self {
+            max_words: MAX_WEB_PRIOR_WORDS,
+            max_word_bytes: MAX_WEB_PRIOR_WORD_BYTES,
+            max_word_text_bytes: MAX_WEB_PRIOR_WORD_TEXT_BYTES,
+            max_bigrams: MAX_WEB_PRIOR_BIGRAMS,
+            max_dict_words: MAX_WEB_PRIOR_DICT_WORDS,
+            max_dict_bytes: MAX_WEB_PRIOR_DICT_BYTES,
+            max_heap_bytes: MAX_WEB_PRIOR_HEAP_BYTES,
+        }
+    }
+}
+
+impl WebPriorLimits {
+    /// Validate every bound fail-closed against hard `CS-37` maxima.
+    pub fn validate(&self) -> Result<(), DevToolsError> {
+        check_range(
+            "web_prior.max_words",
+            self.max_words,
+            1,
+            MAX_WEB_PRIOR_WORDS,
+        )?;
+        check_range(
+            "web_prior.max_word_bytes",
+            self.max_word_bytes,
+            4,
+            MAX_WEB_PRIOR_WORD_BYTES,
+        )?;
+        check_range(
+            "web_prior.max_word_text_bytes",
+            self.max_word_text_bytes,
+            4,
+            MAX_WEB_PRIOR_WORD_TEXT_BYTES,
+        )?;
+        check_range(
+            "web_prior.max_bigrams",
+            self.max_bigrams,
+            1,
+            MAX_WEB_PRIOR_BIGRAMS,
+        )?;
+        check_range(
+            "web_prior.max_dict_words",
+            self.max_dict_words,
+            1,
+            MAX_WEB_PRIOR_DICT_WORDS,
+        )?;
+        check_range(
+            "web_prior.max_dict_bytes",
+            self.max_dict_bytes,
+            4,
+            MAX_WEB_PRIOR_DICT_BYTES,
+        )?;
+        check_range(
+            "web_prior.max_heap_bytes",
+            self.max_heap_bytes,
+            MIN_WEB_PRIOR_HEAP_BYTES,
+            MAX_WEB_PRIOR_HEAP_BYTES,
+        )?;
+        Ok(())
+    }
+}
+
+fn check_range(
+    field: &'static str,
+    value: usize,
+    min: usize,
+    max: usize,
+) -> Result<(), DevToolsError> {
+    if value < min || value > max {
+        return Err(DevToolsError::InvalidConfig {
+            field,
+            reason: format!("must be in {min}..={max}, got {value}"),
+        });
+    }
+    Ok(())
+}
+
+const fn estimate_web_prior_heap_bytes(
+    word_count: usize,
+    word_text_bytes: usize,
+    dict_count: usize,
+    dict_text_bytes: usize,
+    ctx_count: usize,
+    bigram_count: usize,
+) -> usize {
+    let words_bytes = word_text_bytes.saturating_add(word_count.saturating_mul(4));
+    let dict_bytes = dict_text_bytes.saturating_add(dict_count.saturating_mul(4));
+    let per_word_arrays = word_count.saturating_mul(29).saturating_add(12);
+    let csr_ctx_bytes = ctx_count.saturating_mul(12).saturating_add(4);
+    let csr_bigram_bytes = bigram_count.saturating_mul(12);
+    words_bytes
+        .saturating_add(dict_bytes)
+        .saturating_add(per_word_arrays)
+        .saturating_add(csr_ctx_bytes)
+        .saturating_add(csr_bigram_bytes)
+}
 
 /// One unigram entry passed into [`WebPrior::from_entries`].
 #[derive(Debug, Clone, PartialEq)]
@@ -47,6 +184,20 @@ impl SortedWords {
     pub fn from_sorted<'word>(words: impl IntoIterator<Item = &'word str>) -> Self {
         let mut text = String::new();
         let mut ends = Vec::new();
+        for word in words {
+            text.push_str(word);
+            ends.push(u32::try_from(text.len()).unwrap_or(u32::MAX));
+        }
+        Self { text, ends }
+    }
+
+    fn from_sorted_exact<'word>(
+        word_count: usize,
+        text_bytes: usize,
+        words: impl IntoIterator<Item = &'word str>,
+    ) -> Self {
+        let mut text = String::with_capacity(text_bytes);
+        let mut ends = Vec::with_capacity(word_count);
         for word in words {
             text.push_str(word);
             ends.push(u32::try_from(text.len()).unwrap_or(u32::MAX));
@@ -139,6 +290,7 @@ pub struct WebPrior {
     pub follower: Vec<u32>,
     pub prob: Vec<f64>,
     pub covered: Vec<f64>,
+    max_word_bytes: usize,
 }
 
 impl Default for WebPrior {
@@ -162,25 +314,58 @@ impl WebPrior {
             follower: Vec::new(),
             prob: Vec::new(),
             covered: Vec::new(),
+            max_word_bytes: 0,
         }
     }
 
     /// Build a validated, instance-scoped [`WebPrior`] from unigrams, bigrams, and
-    /// dictionary-only trusted spellings.
+    /// dictionary-only trusted spellings enforcing default [`WebPriorLimits`] before allocation.
     pub fn from_entries(
         unigrams: &[WebUnigramEntry],
         bigrams: &[WebBigramEntry],
         extra_dict_words: &[String],
     ) -> Result<Self, DevToolsError> {
-        if unigrams.len() > MAX_WEB_PRIOR_WORDS {
-            return Err(DevToolsError::BudgetExceeded {
-                resource: "web_prior_words",
-                observed: u64::try_from(unigrams.len()).unwrap_or(u64::MAX),
-                max: u64::try_from(MAX_WEB_PRIOR_WORDS).unwrap_or(u64::MAX),
-            });
+        Self::from_entries_with_limits(
+            unigrams,
+            bigrams,
+            extra_dict_words,
+            WebPriorLimits::default(),
+        )
+    }
+
+    /// Build a validated, instance-scoped [`WebPrior`] enforcing explicit [`WebPriorLimits`]
+    /// fail-closed before allocation (`CS-37`).
+    pub fn from_entries_with_limits(
+        unigrams: &[WebUnigramEntry],
+        bigrams: &[WebBigramEntry],
+        extra_dict_words: &[String],
+        limits: WebPriorLimits,
+    ) -> Result<Self, DevToolsError> {
+        limits.validate()?;
+
+        if unigrams.len() > limits.max_words {
+            return Err(budget_exceeded(
+                "web_prior_words",
+                unigrams.len(),
+                limits.max_words,
+            ));
+        }
+        if bigrams.len() > limits.max_bigrams {
+            return Err(budget_exceeded(
+                "web_prior_bigrams",
+                bigrams.len(),
+                limits.max_bigrams,
+            ));
+        }
+        if extra_dict_words.len() > limits.max_dict_words {
+            return Err(budget_exceeded(
+                "web_prior_dict_words",
+                extra_dict_words.len(),
+                limits.max_dict_words,
+            ));
         }
 
-        let mut merged_uni: BTreeMap<String, (f64, bool)> = BTreeMap::new();
+        // Pre-allocation structural and per-word byte validation across all inputs.
         for entry in unigrams {
             if entry.word.is_empty() || !entry.count.is_finite() || entry.count < 0.0 {
                 return Err(DevToolsError::InvalidConfig {
@@ -188,23 +373,126 @@ impl WebPrior {
                     reason: "word must be non-empty with finite non-negative count".to_owned(),
                 });
             }
-            let lower = entry.word.to_lowercase();
-            let slot = merged_uni.entry(lower).or_insert((0.0, false));
-            slot.0 += entry.count;
-            slot.1 = slot.1 || entry.in_dict;
+            if entry.word.len() > limits.max_word_bytes {
+                return Err(budget_exceeded(
+                    "web_prior_word_bytes",
+                    entry.word.len(),
+                    limits.max_word_bytes,
+                ));
+            }
+        }
+        for bigram in bigrams {
+            if !bigram.probability.is_finite() || !(0.0..=1.0).contains(&bigram.probability) {
+                return Err(DevToolsError::InvalidConfig {
+                    field: "web_bigram.probability",
+                    reason: "probability must be finite and in 0.0..=1.0".to_owned(),
+                });
+            }
+            if bigram.context.len() > limits.max_word_bytes {
+                return Err(budget_exceeded(
+                    "web_prior_word_bytes",
+                    bigram.context.len(),
+                    limits.max_word_bytes,
+                ));
+            }
+            if bigram.follower.len() > limits.max_word_bytes {
+                return Err(budget_exceeded(
+                    "web_prior_word_bytes",
+                    bigram.follower.len(),
+                    limits.max_word_bytes,
+                ));
+            }
+        }
+        for word in extra_dict_words {
+            if word.len() > limits.max_word_bytes {
+                return Err(budget_exceeded(
+                    "web_prior_word_bytes",
+                    word.len(),
+                    limits.max_word_bytes,
+                ));
+            }
         }
 
-        let words = SortedWords::from_sorted(merged_uni.keys().map(String::as_str));
-        let word_count = words.len();
-        let count: Vec<f64> = merged_uni.values().map(|&(cnt, _)| cnt).collect();
-        let in_dict: Vec<bool> = merged_uni.values().map(|&(_, dict)| dict).collect();
+        let mut lower_buf = String::with_capacity(limits.max_word_bytes.min(128));
+        let mut merged_uni: BTreeMap<String, (f64, bool)> = BTreeMap::new();
+        let mut word_text_bytes = 0usize;
+        let mut max_word_bytes = 0usize;
 
-        let total: f64 = count.iter().copied().sum();
-        let p0: Vec<f64> = if total > 0.0 {
-            count.iter().map(|&cnt| cnt / total).collect()
+        for entry in unigrams {
+            lowercase_into(&entry.word, &mut lower_buf);
+            if lower_buf.len() > limits.max_word_bytes {
+                return Err(budget_exceeded(
+                    "web_prior_word_bytes",
+                    lower_buf.len(),
+                    limits.max_word_bytes,
+                ));
+            }
+            if let Some(slot) = merged_uni.get_mut(lower_buf.as_str()) {
+                let next_count = slot.0 + entry.count;
+                if !next_count.is_finite() {
+                    return Err(DevToolsError::InvalidConfig {
+                        field: "web_unigram.count",
+                        reason: "merged unigram count overflowed to non-finite float".to_owned(),
+                    });
+                }
+                slot.0 = next_count;
+                slot.1 = slot.1 || entry.in_dict;
+            } else {
+                let next_words = merged_uni.len().saturating_add(1);
+                let next_text_bytes = word_text_bytes.saturating_add(lower_buf.len());
+                if next_text_bytes > limits.max_word_text_bytes {
+                    return Err(budget_exceeded(
+                        "web_prior_word_text_bytes",
+                        next_text_bytes,
+                        limits.max_word_text_bytes,
+                    ));
+                }
+                let projected_heap =
+                    estimate_web_prior_heap_bytes(next_words, next_text_bytes, 0, 0, 0, 0);
+                if projected_heap > limits.max_heap_bytes {
+                    return Err(budget_exceeded(
+                        "web_prior_heap_bytes",
+                        projected_heap,
+                        limits.max_heap_bytes,
+                    ));
+                }
+                max_word_bytes = max_word_bytes.max(lower_buf.len());
+                word_text_bytes = next_text_bytes;
+                merged_uni.insert(lower_buf.clone(), (entry.count, entry.in_dict));
+            }
+        }
+
+        let word_count = merged_uni.len();
+        let words = SortedWords::from_sorted_exact(
+            word_count,
+            word_text_bytes,
+            merged_uni.keys().map(String::as_str),
+        );
+        let mut count = Vec::with_capacity(word_count);
+        let mut in_dict = Vec::with_capacity(word_count);
+        let mut total = 0.0;
+        for &(cnt, dict) in merged_uni.values() {
+            let next_total = total + cnt;
+            if !next_total.is_finite() {
+                return Err(DevToolsError::InvalidConfig {
+                    field: "web_unigram.count",
+                    reason: "aggregate unigram count overflowed to non-finite float".to_owned(),
+                });
+            }
+            count.push(cnt);
+            in_dict.push(dict);
+            total = next_total;
+        }
+        drop(merged_uni);
+
+        let mut p0 = Vec::with_capacity(word_count);
+        if total > 0.0 {
+            for &cnt in &count {
+                p0.push(cnt / total);
+            }
         } else {
-            vec![0.0; word_count]
-        };
+            p0.resize(word_count, 0.0);
+        }
         let mut p0_cum = Vec::with_capacity(word_count.saturating_add(1));
         let mut acc = 0.0;
         p0_cum.push(0.0);
@@ -213,38 +501,118 @@ impl WebPrior {
             p0_cum.push(acc);
         }
 
-        let mut dict_extra: Vec<String> = extra_dict_words
-            .iter()
-            .map(|word| word.to_lowercase())
-            .filter(|word| !word.is_empty() && words.find(word).is_none())
-            .collect();
-        dict_extra.sort_unstable();
-        dict_extra.dedup();
-        let dict_only = SortedWords::from_sorted(dict_extra.iter().map(String::as_str));
-
-        let mut grouped: BTreeMap<usize, BTreeMap<u32, f64>> = BTreeMap::new();
-        for bigram in bigrams {
-            if !bigram.probability.is_finite() || !(0.0..=1.0).contains(&bigram.probability) {
-                return Err(DevToolsError::InvalidConfig {
-                    field: "web_bigram.probability",
-                    reason: "probability must be finite and in 0.0..=1.0".to_owned(),
-                });
+        let mut dict_set: BTreeSet<String> = BTreeSet::new();
+        let mut dict_text_bytes = 0usize;
+        for word in extra_dict_words {
+            if word.is_empty() {
+                continue;
             }
-            let ctx_lower = bigram.context.to_lowercase();
-            let ctx_idx = if ctx_lower == "<s>" {
+            lowercase_into(word, &mut lower_buf);
+            if lower_buf.len() > limits.max_word_bytes {
+                return Err(budget_exceeded(
+                    "web_prior_word_bytes",
+                    lower_buf.len(),
+                    limits.max_word_bytes,
+                ));
+            }
+            if words.find(&lower_buf).is_some() || dict_set.contains(lower_buf.as_str()) {
+                continue;
+            }
+            let next_dict_words = dict_set.len().saturating_add(1);
+            let next_dict_bytes = dict_text_bytes.saturating_add(lower_buf.len());
+            if next_dict_bytes > limits.max_dict_bytes {
+                return Err(budget_exceeded(
+                    "web_prior_dict_bytes",
+                    next_dict_bytes,
+                    limits.max_dict_bytes,
+                ));
+            }
+            let projected_heap = estimate_web_prior_heap_bytes(
+                word_count,
+                word_text_bytes,
+                next_dict_words,
+                next_dict_bytes,
+                0,
+                0,
+            );
+            if projected_heap > limits.max_heap_bytes {
+                return Err(budget_exceeded(
+                    "web_prior_heap_bytes",
+                    projected_heap,
+                    limits.max_heap_bytes,
+                ));
+            }
+            dict_text_bytes = next_dict_bytes;
+            dict_set.insert(lower_buf.clone());
+        }
+        let dict_count = dict_set.len();
+        let dict_only = SortedWords::from_sorted_exact(
+            dict_count,
+            dict_text_bytes,
+            dict_set.iter().map(String::as_str),
+        );
+        drop(dict_set);
+
+        let mut ctx_buf = lower_buf;
+        let mut fol_buf = String::with_capacity(limits.max_word_bytes.min(128));
+        let mut grouped: BTreeMap<usize, BTreeMap<u32, f64>> = BTreeMap::new();
+        let mut distinct_bigrams = 0usize;
+
+        for bigram in bigrams {
+            lowercase_into(&bigram.context, &mut ctx_buf);
+            if ctx_buf.len() > limits.max_word_bytes {
+                return Err(budget_exceeded(
+                    "web_prior_word_bytes",
+                    ctx_buf.len(),
+                    limits.max_word_bytes,
+                ));
+            }
+            let ctx_idx = if ctx_buf == "<s>" {
                 word_count
-            } else if let Some(idx) = words.find(&ctx_lower) {
+            } else if let Some(idx) = words.find(&ctx_buf) {
                 idx
             } else {
                 continue;
             };
-            let fol_lower = bigram.follower.to_lowercase();
-            let Some(fol_idx) = words.find(&fol_lower) else {
+            lowercase_into(&bigram.follower, &mut fol_buf);
+            if fol_buf.len() > limits.max_word_bytes {
+                return Err(budget_exceeded(
+                    "web_prior_word_bytes",
+                    fol_buf.len(),
+                    limits.max_word_bytes,
+                ));
+            }
+            let Some(fol_idx) = words.find(&fol_buf) else {
                 continue;
             };
             let Ok(fol_u32) = u32::try_from(fol_idx) else {
                 continue;
             };
+            let already_present = grouped
+                .get(&ctx_idx)
+                .is_some_and(|followers| followers.contains_key(&fol_u32));
+            if !already_present {
+                let next_contexts = grouped
+                    .len()
+                    .saturating_add(usize::from(!grouped.contains_key(&ctx_idx)));
+                let next_bigrams = distinct_bigrams.saturating_add(1);
+                let projected_heap = estimate_web_prior_heap_bytes(
+                    word_count,
+                    word_text_bytes,
+                    dict_count,
+                    dict_text_bytes,
+                    next_contexts,
+                    next_bigrams,
+                );
+                if projected_heap > limits.max_heap_bytes {
+                    return Err(budget_exceeded(
+                        "web_prior_heap_bytes",
+                        projected_heap,
+                        limits.max_heap_bytes,
+                    ));
+                }
+                distinct_bigrams = next_bigrams;
+            }
             grouped
                 .entry(ctx_idx)
                 .or_default()
@@ -253,8 +621,8 @@ impl WebPrior {
 
         let mut slot = vec![NO_SLOT; word_count.saturating_add(1)];
         let mut start = Vec::with_capacity(grouped.len().saturating_add(1));
-        let mut follower = Vec::new();
-        let mut prob = Vec::new();
+        let mut follower = Vec::with_capacity(distinct_bigrams);
+        let mut prob = Vec::with_capacity(distinct_bigrams);
         let mut covered = Vec::with_capacity(grouped.len());
 
         for (slot_idx, (ctx_idx, followers)) in grouped.into_iter().enumerate() {
@@ -272,7 +640,7 @@ impl WebPrior {
         }
         start.push(u32::try_from(follower.len()).unwrap_or(u32::MAX));
 
-        Ok(Self {
+        let prior = Self {
             words,
             count,
             p0,
@@ -284,7 +652,17 @@ impl WebPrior {
             follower,
             prob,
             covered,
-        })
+            max_word_bytes,
+        };
+        let actual_heap = prior.heap_bytes();
+        if actual_heap > limits.max_heap_bytes {
+            return Err(budget_exceeded(
+                "web_prior_heap_bytes",
+                actual_heap,
+                limits.max_heap_bytes,
+            ));
+        }
+        Ok(prior)
     }
 
     /// Number of words in the web vocabulary.
@@ -295,6 +673,21 @@ impl WebPrior {
     /// Returns `true` when the web prior contains no words.
     pub fn is_empty(&self) -> bool {
         self.words.is_empty()
+    }
+
+    /// Total number of stored bigram CSR entries.
+    pub fn bigram_count(&self) -> usize {
+        self.follower.len()
+    }
+
+    /// Number of dictionary-only trusted spellings stored outside the web unigram table.
+    pub fn dict_only_len(&self) -> usize {
+        self.dict_only.len()
+    }
+
+    /// Maximum UTF-8 byte length among all words stored in the web unigram vocabulary.
+    pub const fn max_word_bytes(&self) -> usize {
+        self.max_word_bytes
     }
 
     /// Whether web vocabulary word `idx` belongs to the trusted dictionary.

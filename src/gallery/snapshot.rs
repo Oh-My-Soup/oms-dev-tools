@@ -142,13 +142,9 @@ pub fn render_gallery_snapshots(
     let width = options.width.clamp(MIN_GALLERY_WIDTH, MAX_GALLERY_WIDTH);
     let rendered_at_unix_ms = options.clock.now_unix_ms();
     let surfaces = resolve_selected_surfaces(options);
-    let states = if options.states.is_empty() {
-        GALLERY_STATES.to_vec()
-    } else {
-        options.states.clone()
-    };
+    let states = resolve_selected_states(options);
 
-    for &surface in &surfaces {
+    for &surface in surfaces.as_slice() {
         if let Some(target_id) = options.filter_for(surface) {
             if catalog.get(surface, target_id).is_none() {
                 return Err(DevToolsError::UnknownIdentifier {
@@ -162,7 +158,7 @@ pub fn render_gallery_snapshots(
     let mut sections = Vec::new();
     let mut digest_input = format!("width={width};ts={rendered_at_unix_ms};\n");
 
-    for surface in surfaces {
+    for &surface in surfaces.as_slice() {
         let filter_id = options.filter_for(surface);
         for fixture in catalog.fixtures_for_surface(surface) {
             if let Some(required) = filter_id {
@@ -170,7 +166,13 @@ pub fn render_gallery_snapshots(
                     continue;
                 }
             }
-            let section = render_section(fixture, &states, width, options.expanded, options.plain);
+            let section = render_section(
+                fixture,
+                states.as_slice(),
+                width,
+                options.expanded,
+                options.plain,
+            );
             digest_input.push_str(&section.id);
             digest_input.push(':');
             digest_input.push_str(section.section_digest.as_hex());
@@ -190,21 +192,114 @@ pub fn render_gallery_snapshots(
     })
 }
 
-fn resolve_selected_surfaces(options: &GalleryRenderOptions) -> Vec<GallerySurface> {
-    let mut implied = Vec::new();
-    for surface in GALLERY_SURFACES {
+struct SelectedSurfaces {
+    items: [GallerySurface; 3],
+    len: usize,
+}
+
+impl SelectedSurfaces {
+    fn as_slice(&self) -> &[GallerySurface] {
+        self.items.get(..self.len).unwrap_or(&[])
+    }
+}
+
+struct SelectedStates {
+    items: [GalleryState; 4],
+    len: usize,
+}
+
+impl SelectedStates {
+    fn as_slice(&self) -> &[GalleryState] {
+        self.items.get(..self.len).unwrap_or(&[])
+    }
+}
+
+fn resolve_selected_surfaces(options: &GalleryRenderOptions) -> SelectedSurfaces {
+    let mut seen = [false; 3];
+    let mut count = 0usize;
+
+    for (idx, &surface) in GALLERY_SURFACES.iter().enumerate() {
         if options.filter_for(surface).is_some() {
-            implied.push(surface);
+            if let Some(flag) = seen.get_mut(idx) {
+                if !*flag {
+                    *flag = true;
+                    count = count.saturating_add(1);
+                }
+            }
         }
     }
-    if options.surfaces.is_empty() && implied.is_empty() {
-        return GALLERY_SURFACES.to_vec();
+    for &surface in &options.surfaces {
+        let idx = match surface {
+            GallerySurface::Tool => 0,
+            GallerySurface::Composer => 1,
+            GallerySurface::Segment => 2,
+        };
+        if let Some(flag) = seen.get_mut(idx) {
+            if !*flag {
+                *flag = true;
+                count = count.saturating_add(1);
+                if count == GALLERY_SURFACES.len() {
+                    break;
+                }
+            }
+        }
     }
-    GALLERY_SURFACES
-        .iter()
-        .copied()
-        .filter(|surface| options.surfaces.contains(surface) || implied.contains(surface))
-        .collect()
+    if count == 0 {
+        return SelectedSurfaces {
+            items: GALLERY_SURFACES,
+            len: GALLERY_SURFACES.len(),
+        };
+    }
+    let mut items = GALLERY_SURFACES;
+    let mut len = 0usize;
+    for (idx, &surface) in GALLERY_SURFACES.iter().enumerate() {
+        if seen.get(idx).copied().unwrap_or(false) {
+            if let Some(slot) = items.get_mut(len) {
+                *slot = surface;
+                len = len.saturating_add(1);
+            }
+        }
+    }
+    SelectedSurfaces { items, len }
+}
+
+fn resolve_selected_states(options: &GalleryRenderOptions) -> SelectedStates {
+    if options.states.is_empty() {
+        return SelectedStates {
+            items: GALLERY_STATES,
+            len: GALLERY_STATES.len(),
+        };
+    }
+    let mut seen = [false; 4];
+    let mut count = 0usize;
+    for &state in &options.states {
+        let idx = match state {
+            GalleryState::Streaming => 0,
+            GalleryState::Progress => 1,
+            GalleryState::Success => 2,
+            GalleryState::Error => 3,
+        };
+        if let Some(flag) = seen.get_mut(idx) {
+            if !*flag {
+                *flag = true;
+                count = count.saturating_add(1);
+                if count == GALLERY_STATES.len() {
+                    break;
+                }
+            }
+        }
+    }
+    let mut items = GALLERY_STATES;
+    let mut len = 0usize;
+    for (idx, &state) in GALLERY_STATES.iter().enumerate() {
+        if seen.get(idx).copied().unwrap_or(false) {
+            if let Some(slot) = items.get_mut(len) {
+                *slot = state;
+                len = len.saturating_add(1);
+            }
+        }
+    }
+    SelectedStates { items, len }
 }
 
 fn render_section(
